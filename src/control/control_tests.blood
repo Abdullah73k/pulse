@@ -1,0 +1,306 @@
+namespace pulse
+
+test "all ControlCmd variants and ControlReply round-trip cleanly through JSON framing" {
+    let cmds: Vec<ControlCmd> = [
+        ControlCmd.Status,
+        ControlCmd.Inspect,
+        ControlCmd.Screenshot { path: "/tmp/pulse-shot.png" },
+        ControlCmd.ListParams,
+        ControlCmd.GetParam { name: "lpf_cutoff_hz" },
+        ControlCmd.SetParam { name: "lpf_cutoff_hz", value: 1420.5, source: "mcp" },
+        ControlCmd.ListPresets,
+        ControlCmd.LoadPreset { name: "Crimson Moon" },
+        ControlCmd.NoteOn { midi: 60, velocity: 0.9 },
+        ControlCmd.NoteOff { midi: 60 },
+        ControlCmd.AllNotesOff,
+        ControlCmd.SetStep { lane: "synth", step: 4, active: true, note: .Some(64u8), velocity: 0.8 },
+        ControlCmd.SetTransport { playing: .Some(true), bpm: .Some(124.0), swing: .Some(0.12) },
+        ControlCmd.RunQa { bars: 4 },
+        ControlCmd.RenderWav { path: "/tmp/out.wav", bars: 2 },
+        ControlCmd.ExportBlood,
+        ControlCmd.Logs { limit: 25 },
+        ControlCmd.Quit,
+    ]
+
+    for i in 0..cmds.len() {
+        let req = control_request_new(cmds[i].clone())
+        let framed = match control_encode_request_frame(req) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(framed.len() > 2 && framed[framed.len() - 1] == '\n')
+        let decoded = match control_decode_request_frame(framed.view_of()) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(decoded == req)
+    }
+
+    let ok_rep = control_reply_ok("{\"voices\":4}")
+    let ok_bytes = match control_encode_reply_frame(ok_rep) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let ok_dec = match control_decode_reply_frame(ok_bytes.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(ok_dec == ok_rep)
+
+    let fail_rep = control_reply_fail("unknown preset")
+    let fail_bytes = match control_encode_reply_frame(fail_rep) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let fail_dec = match control_decode_reply_frame(fail_bytes.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(fail_dec == fail_rep)
+}
+
+test "framing rejects oversized, empty, embedded-newline, and malformed JSON payloads" {
+    let empty: [u8; 0] = []
+    assert(control_decode_request_frame(empty) is .Err(ControlError.MalformedFrame { .. }))
+
+    let nl_only = std.bytes.of_str("\n")
+    assert(control_decode_request_frame(nl_only.view_of()) is .Err(ControlError.MalformedFrame { .. }))
+
+    let ws_only = std.bytes.of_str("   \t \r\n")
+    assert(control_decode_request_frame(ws_only.view_of()) is .Err(ControlError.MalformedFrame { .. }))
+
+    let bad_json = std.bytes.of_str("{not valid json\n")
+    assert(control_decode_request_frame(bad_json.view_of()) is .Err(ControlError.InvalidJson { .. }))
+
+    let two_lines = std.bytes.of_str("{\"v\":\"1\"}\n{\"v\":\"1\"}\n")
+    assert(control_decode_request_frame(two_lines.view_of()) is .Err(ControlError.MalformedFrame { .. }))
+
+    // Over-1-MiB frame must fail with FrameTooLarge.
+    let huge: Vec<u8> = []
+    for _ in 0..(CONTROL_MAX_REQUEST_BYTES + 16) {
+        huge.push('a')
+    }
+    huge.push('\n')
+    assert(control_decode_request_frame(huge.view_of()) is .Err(ControlError.FrameTooLarge { .. }))
+
+    // CRLF-terminated valid reply decodes cleanly.
+    let crlf = std.bytes.of_str("{\"ok\":true,\"version\":\"1\",\"data_json\":\"{}\",\"error\":null}\r\n")
+    let decoded = match control_decode_reply_frame(crlf.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(decoded.ok && decoded.version == "1")
+}
+
+test "peer UID authorization accepts matching UID and rejects mismatches" {
+    assert(control_peer_uid_allowed(501, .Some(501)))
+    assert(!control_peer_uid_allowed(502, .Some(501)))
+    assert(!control_peer_uid_allowed(0, .Some(501)))
+    assert(!control_peer_uid_allowed(501, .None))
+}
+
+test "default socket path respects PULSE_SOCKET override, HOME, and dev suffix" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/tmp/pulse-home")
+        assert(control_default_socket_path(false) == "/tmp/pulse-home/.pulse/control.sock")
+        assert(control_default_socket_path(true) == "/tmp/pulse-home/.pulse/control-dev.sock")
+
+        std.sys.Env.Test.set("PULSE_SOCKET", "/tmp/custom.sock")
+        assert(control_default_socket_path(false) == "/tmp/custom.sock")
+        assert(control_default_socket_path(true) == "/tmp/custom.sock")
+    }
+}
+
+test "Unix socket server enforces 0o600 mode, serves client round-trip, wakes pipe, and cleans up" {
+    provide { std.sys.Host } {
+    let dir = match try std.test.TempDir.new_in("/tmp", "pctl-") {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    defer dir.close_quiet()
+
+    let sock = match try dir.join("control.sock") {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+
+    // Before server opens, client reports NotRunning cleanly.
+    assert(!control_is_running(sock))
+    assert(control_send_command(sock, control_request_new(ControlCmd.Status), 500) is .Err(ControlError.NotRunning { .. }))
+
+    let srv = match control_server_open(sock) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    defer control_server_close(move srv)
+
+    // Verify socket path, 0o600 permissions, live detection, and valid wakeup/listener fds.
+    assert(control_server_path(srv) == sock)
+    assert(control_server_wake_fd(srv) >= 0)
+    assert(control_server_listener_fd(srv) >= 0)
+    assert(control_is_running(sock))
+
+    let st = match try std.sys.Fs.stat(sock) {
+        .Ok(info) => info,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert((st.mode & 0o777u16) == 0o600u16)
+
+    // Verify non-blocking wake pipe signal + drain semantics.
+    assert(control_server_drain_wake(srv) == 0)
+    assert(control_server_signal_wake(srv))
+    assert(control_server_signal_wake(srv))
+    assert(control_server_drain_wake(srv) == 2)
+    assert(control_server_drain_wake(srv) == 0)
+
+    // Verify live-socket conflict refuses to hijack an active server.
+    let conflict_rejected = match control_server_open(sock) {
+        .Ok(dup) => {
+            control_server_close(move dup)
+            false
+        }
+        .Err(_) => true,
+    }
+    assert(conflict_rejected)
+    assert(control_is_running(sock))
+
+    // Verify idle serve_one returns false without blocking.
+    let idle = match control_server_try_serve_one(srv, 500, |_req| -> ControlReply { control_reply_ok("{}") }) {
+        .Ok(served) => served,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(!idle)
+
+    // Live end-to-end client/server round-trip via concurrent task + control_send_command.
+    let reply_out = provide { std.tasks.PoolTasks } {
+        scope {
+            let sock_c = sock.clone()
+            let client_task = fork {
+                provide { std.sys.Unix.Live } {
+                    control_send_command(
+                        sock_c,
+                        control_request_new(ControlCmd.SetParam {
+                            name: "lpf_cutoff_hz",
+                            value: 2200.0,
+                            source: "test",
+                        }),
+                        2000,
+                    )
+                }
+            }
+            let served_count: u64 = 0
+            let wait_deadline = control_deadline_ns(2000)
+            while served_count == 0 && std.sys.Clock.now() < wait_deadline {
+                let n = control_server_serve_pending(srv, 4, 1000, |req: ControlRequest| -> ControlReply {
+                    match req.cmd {
+                        ControlCmd.SetParam { name, value, source } =>
+                            control_reply_ok("{\"param\":\"$name\",\"value\":$value,\"source\":\"$source\"}"),
+                        _ => control_reply_fail("unexpected command"),
+                    }
+                })
+                served_count += n
+                if served_count == 0 {
+                    std.tasks.fiber_yield()
+                }
+            }
+            assert(served_count == 1)
+            std.tasks.Task.join_ok(move client_task)
+        }
+    }
+
+    let reply = match reply_out {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(reply.ok)
+    assert(reply.data_json.contains("lpf_cutoff_hz"))
+    assert(reply.data_json.contains("2200"))
+    }
+}
+
+test "Unix socket server recovers stale socket and unlinks cleanly on close" {
+    provide { std.sys.Host } {
+    let dir = match try std.test.TempDir.new_in("/tmp", "pstale-") {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    defer dir.close_quiet()
+
+    let sock = match try dir.join("stale.sock") {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+
+    // Create a real leftover socket file by binding and closing without unlinking.
+    let stale_fd = match try std.sys.Unix.listen_with_mode(sock, 4, 0o600u32) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    std.sys.Net.close_quiet(move stale_fd)
+    assert((try std.sys.Fs.exists(sock)).ok() ?? false)
+    assert(!control_is_running(sock))
+
+    // Opening ControlServer on the stale path probes, unlinks, and rebinds cleanly.
+    let srv = match control_server_open(sock) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(control_is_running(sock))
+    control_server_close(move srv)
+
+    // After close, the socket file is removed and client gets NotRunning.
+    assert(!((try std.sys.Fs.exists(sock)).ok() ?? true))
+    assert(control_send_command(sock, control_request_new(ControlCmd.Status), 500) is .Err(ControlError.NotRunning { .. }))
+    }
+}

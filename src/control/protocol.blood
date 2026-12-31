@@ -1,0 +1,261 @@
+/// Versioned newline-delimited JSON protocol for Pulse's local Unix-domain control plane.
+/// Shared by the live GUI server, `pulse ctl`, and `pulse mcp`.
+namespace pulse
+
+priv const CONTROL_PROTOCOL_VERSION: str = "1"
+priv const CONTROL_MAX_REQUEST_BYTES: u64 = 1_048_576
+priv const CONTROL_MAX_REPLY_BYTES: u64 = 4_194_304
+priv const CONTROL_POLL_STEP_MS: i64 = 1
+
+/// Errors produced by control-plane framing, transport, authentication, and decoding.
+@derive(Eq, Show)
+pub enum ControlError {
+    NotRunning { path: str },
+    TimedOut { path: str },
+    FrameTooLarge { bytes: u64, limit: u64 },
+    MalformedFrame { detail: str },
+    EmptyProbe,
+    InvalidJson { detail: str },
+    PeerRejected { detail: str },
+    IoFailed { detail: str },
+}
+
+/// Typed live control commands dispatched to a running Pulse desktop or headless instance.
+@derive(Eq, Show, std.Json)
+pub enum ControlCmd {
+    Status,
+    Inspect,
+    Screenshot { path: str },
+    ListParams,
+    GetParam { name: str },
+    SetParam { name: str, value: f64, source: str = "agent" },
+    ListPresets,
+    LoadPreset { name: str },
+    NoteOn { midi: u8, velocity: f32 = 0.85 },
+    NoteOff { midi: u8 },
+    AllNotesOff,
+    SetStep { lane: str, step: u8, active: bool, note: Option<u8> = .None, velocity: f32 = 0.85 },
+    SetTransport { playing: Option<bool> = .None, bpm: Option<f32> = .None, swing: Option<f32> = .None },
+    RunQa { bars: u32 = 2 },
+    RenderWav { path: str, bars: u32 = 2 },
+    ExportBlood,
+    Logs { limit: u32 = 50 },
+    Quit,
+}
+
+/// Versioned request envelope sent over the control socket.
+@derive(Eq, Show, std.Json)
+pub struct ControlRequest {
+    pub v: str = "1"
+    pub id: Option<str> = .None
+    pub cmd: ControlCmd
+}
+
+/// Structured response returned by the live Pulse control server.
+@derive(Eq, Show, std.Json)
+pub struct ControlReply {
+    pub ok: bool
+    pub version: str = "1"
+    pub data_json: str = "{}"
+    pub error: Option<str> = .None
+}
+
+priv fn control_request_new(cmd: ControlCmd) -> ControlRequest {
+    ControlRequest { v: CONTROL_PROTOCOL_VERSION, id: .None, cmd: cmd.clone() }
+}
+
+priv fn control_reply_ok(data_json: str) -> ControlReply {
+    ControlReply { ok: true, version: CONTROL_PROTOCOL_VERSION, data_json: data_json.clone(), error: .None }
+}
+
+priv fn control_reply_fail(message: str) -> ControlReply {
+    ControlReply { ok: false, version: CONTROL_PROTOCOL_VERSION, data_json: "{}", error: .Some(message.clone()) }
+}
+
+priv fn control_frame_json_line(json_text: str, max_bytes: u64) -> Result<Vec<u8>, ControlError> {
+    let n = json_text.len()
+    if n == 0 {
+        return .Err(ControlError.MalformedFrame { detail: "empty JSON payload" })
+    }
+    for i in 0..n {
+        let b = json_text.byte(i)
+        if b == '\n' || b == '\r' {
+            return .Err(ControlError.MalformedFrame { detail: "JSON frame payload contains embedded newline" })
+        }
+    }
+    let total = n + 1
+    if total > max_bytes {
+        return .Err(ControlError.FrameTooLarge { bytes: total, limit: max_bytes })
+    }
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(json_text.byte(i))
+    }
+    out.push('\n')
+    .Ok(out)
+}
+
+priv fn control_strip_frame_line(frame: [u8], max_bytes: u64) -> Result<str, ControlError> {
+    let n = frame.len()
+    if n == 0 {
+        return .Err(ControlError.MalformedFrame { detail: "empty frame" })
+    }
+    if n > max_bytes {
+        return .Err(ControlError.FrameTooLarge { bytes: n, limit: max_bytes })
+    }
+    let end = n
+    if end > 0 && frame[end - 1] == '\n' {
+        end -= 1
+    }
+    if end > 0 && frame[end - 1] == '\r' {
+        end -= 1
+    }
+    if end == 0 {
+        return .Err(ControlError.MalformedFrame { detail: "empty frame line" })
+    }
+    let copy: Vec<u8> = []
+    let has_non_ws = false
+    for i in 0..end {
+        let b = frame[i]
+        if b == '\n' || b == '\r' {
+            return .Err(ControlError.MalformedFrame { detail: "unexpected newline inside frame" })
+        }
+        if b != ' ' && b != '\t' {
+            has_non_ws = true
+        }
+        copy.push(b)
+    }
+    if !has_non_ws {
+        return .Err(ControlError.MalformedFrame { detail: "whitespace-only frame" })
+    }
+    match try std.text.from_utf8(copy) {
+        .Ok(text) => .Ok(text),
+        .Err(_) => .Err(ControlError.MalformedFrame { detail: "frame is not valid UTF-8" }),
+    }
+}
+
+priv fn control_encode_request_frame(req: ControlRequest) -> Result<Vec<u8>, ControlError> {
+    let encoded = std.json.encode(req)
+    control_frame_json_line(encoded, CONTROL_MAX_REQUEST_BYTES)
+}
+
+priv fn control_decode_request_frame(frame: [u8]) -> Result<ControlRequest, ControlError> {
+    let text = match control_strip_frame_line(frame, CONTROL_MAX_REQUEST_BYTES) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match try std.json.decode<ControlRequest>(text) {
+        .Ok(req) => .Ok(req),
+        .Err(bad) => .Err(ControlError.InvalidJson { detail: bad.format() }),
+    }
+}
+
+priv fn control_encode_reply_frame(reply: ControlReply) -> Result<Vec<u8>, ControlError> {
+    let encoded = std.json.encode(reply)
+    control_frame_json_line(encoded, CONTROL_MAX_REPLY_BYTES)
+}
+
+priv fn control_decode_reply_frame(frame: [u8]) -> Result<ControlReply, ControlError> {
+    let text = match control_strip_frame_line(frame, CONTROL_MAX_REPLY_BYTES) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match try std.json.decode<ControlReply>(text) {
+        .Ok(reply) => .Ok(reply),
+        .Err(bad) => .Err(ControlError.InvalidJson { detail: bad.format() }),
+    }
+}
+
+priv fn control_shutdown_write_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.shutdown_write(fd) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn control_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + timeout_ms * 1_000_000
+}
+
+priv fn control_write_all_bytes(
+    fd: std.os.Fd,
+    bytes: [u8],
+    path: str,
+    deadline_ns: u64,
+) -> Result<(), ControlError> needs { std.sys.Net, std.sys.Clock } {
+    let total = bytes.len()
+    if total == 0 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let sent: u64 = 0
+    while sent < total {
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0 {
+                    return .Err(ControlError.IoFailed { detail: "zero-byte socket write" })
+                }
+                sent += n
+            }
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .Err(ControlError.TimedOut { path: path.clone() })
+                    }
+                    std.sys.Clock.sleep(std.time.millis(CONTROL_POLL_STEP_MS))
+                } else {
+                    return .Err(ControlError.IoFailed { detail: "socket write failed" })
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Read one bounded newline-delimited frame (`<= max_bytes`) from a non-blocking stream socket.
+priv fn control_read_framed_line(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    path: str,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, ControlError> needs { std.sys.Net, std.sys.Clock } {
+    let line: Vec<u8> = []
+    let scratch = std.bytes.Bytes.new()
+    while true {
+        scratch.clear()
+        let remaining = if line.len() >= max_bytes { 1u64 } else { max_bytes - line.len() + 1 }
+        let chunk_cap = if remaining < 4096 { remaining } else { 4096 }
+        match try std.sys.Net.recv_upto(fd, mut scratch, chunk_cap) {
+            .Ok(n) => {
+                if n == 0 {
+                    if line.is_empty() {
+                        return .Err(ControlError.EmptyProbe)
+                    }
+                    return .Err(ControlError.MalformedFrame { detail: "truncated frame missing trailing newline" })
+                }
+                for i in 0..n {
+                    let b = scratch.byte(i)
+                    line.push(b)
+                    if line.len() > max_bytes {
+                        return .Err(ControlError.FrameTooLarge { bytes: line.len(), limit: max_bytes })
+                    }
+                    if b == '\n' {
+                        return .Ok(line)
+                    }
+                }
+            }
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .Err(ControlError.TimedOut { path: path.clone() })
+                    }
+                    std.sys.Clock.sleep(std.time.millis(CONTROL_POLL_STEP_MS))
+                } else {
+                    return .Err(ControlError.IoFailed { detail: "socket read failed" })
+                }
+            }
+        }
+    }
+    .Err(ControlError.MalformedFrame { detail: "unreachable frame termination" })
+}
