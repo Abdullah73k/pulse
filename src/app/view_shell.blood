@@ -1,0 +1,272 @@
+/// Full Apple Liquid Glass desktop view (`draw_studio_app`) composing header bar, 6-engine &
+/// 10-preset selector, 3-bank 2x4 rotary knob deck, live oscilloscope & meters, 5x16 groovebox,
+/// 2-octave playable piano, collapsible Live Blood Score drawer, and frosted onboarding sheet.
+namespace pulse
+
+priv fn map_app_knob(a: KnobAction) -> AppMsg { AppMsg.Knob(a) }
+priv fn map_app_seq(a: SequencerAction) -> AppMsg { AppMsg.Seq(a) }
+priv fn map_app_key(a: KeyboardAction) -> AppMsg { AppMsg.Key(a) }
+priv fn map_app_code(a: CodeDrawerAction) -> AppMsg { AppMsg.Code(a) }
+priv fn map_app_onboard(a: OnboardingAction) -> AppMsg { AppMsg.Onboard(a) }
+
+priv fn draw_bank_tab(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    bank: KnobBank,
+    active: KnobBank,
+    theme: ui.tokens.Theme,
+) {
+    let pal = studio_palette(theme)
+    let is_cur = bank == active
+    let bg = if is_cur {
+        pal.accent_cyan.with_alpha(if pal.dark { 0.24 } else { 0.16 })
+    } else {
+        pal.pill_bg
+    }
+    let rim = if is_cur { pal.accent_cyan.with_alpha(0.55) } else { pal.border_subtle }
+    let ink = if is_cur {
+        if pal.dark {
+            ui.Color.over_srgb(pal.accent_cyan, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.72)
+        } else {
+            pal.text_primary
+        }
+    } else {
+        pal.text_secondary
+    }
+    let tab_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.pill_hover)
+        pressed_bg: .Some(pal.pill_pressed)
+        border: .Some(rim)
+        border_w: 0.65
+        corners: .Capsule
+        glass: .Pill
+        glass_rim: .Some(studio_pill_rim(theme))
+        pad: ui.Insets.xy(9.0, 3.0)
+        animate: true
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ink)
+        font: font_readout(10.0, .Center)
+        text_trim: .Cap
+    })
+    v.row(key, ui.Box { style: tab_st, w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(AppMsg.SelectBank { bank })
+        v.describe_label(bank.label())
+        v.text("lbl", bank.label(), lbl_st)
+    }
+}
+
+priv fn draw_engine_chip(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    kind: EngineKind,
+    active: EngineKind,
+    theme: ui.tokens.Theme,
+) {
+    let pal = studio_palette(theme)
+    let is_cur = kind == active
+    let bg = if is_cur {
+        pal.accent_crimson.with_alpha(if pal.dark { 0.28 } else { 0.16 })
+    } else {
+        pal.pill_bg
+    }
+    let rim = if is_cur { pal.accent_crimson.with_alpha(0.58) } else { pal.border_subtle }
+    let ink = if is_cur {
+        if pal.dark {
+            ui.Color.over_srgb(pal.accent_crimson, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.72)
+        } else {
+            pal.text_primary
+        }
+    } else {
+        pal.text_secondary
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.pill_hover)
+        pressed_bg: .Some(pal.pill_pressed)
+        border: .Some(rim)
+        border_w: 0.65
+        corners: .Capsule
+        glass: .Pill
+        glass_rim: .Some(studio_pill_rim(theme))
+        pad: ui.Insets.xy(8.0, 3.0)
+        animate: true
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ink)
+        font: font_readout(9.5, .Center)
+        text_trim: .Cap
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(AppMsg.SelectEngine { kind })
+        v.describe_label(kind.label())
+        v.text("lbl", kind.label(), lbl_st)
+    }
+}
+
+priv fn draw_app_header(mut v: ui.View<AppMsg>, state: AppState) {
+    let pal = studio_palette(state.theme)
+    let word_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: font_display(20.0)
+        text_trim: .Cap
+    })
+    let logo_st = v.style(ui.Style {
+        bg: .Some(pal.accent_crimson.with_alpha(if pal.dark { 0.24 } else { 0.16 }))
+        border: .Some(pal.accent_crimson.with_alpha(0.55))
+        border_w: 0.65
+        corners: .Squircle
+        radius: 9.0
+    })
+    let logo_ink = if pal.dark {
+        ui.Color.over_srgb(pal.accent_crimson, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.78)
+    } else {
+        pal.accent_crimson
+    }
+    let mcp_active = state.is_agent_active()
+
+    glass_card(mut v, "topbar", state.theme, .Fill, .Fixed { pt: 48.0 }, 8.0, 0.0) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            // Brand + 6-engine segmented selector.
+            v.row("brand", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("logo", ui.Box { style: logo_st, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.system_symbol("sym", "waveform", 16.0, 14.0, 2u8, ui.IconTint.Color { color: logo_ink })
+                }
+                v.text("name", "Pulse", word_st)
+                v.row("engines", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    draw_engine_chip(mut v, "e0", .Analog, state.params.engine, state.theme)
+                    draw_engine_chip(mut v, "e1", .Fm, state.params.engine, state.theme)
+                    draw_engine_chip(mut v, "e2", .Reese, state.params.engine, state.theme)
+                    draw_engine_chip(mut v, "e3", .Pluck, state.params.engine, state.theme)
+                    draw_engine_chip(mut v, "e4", .Chiptune, state.params.engine, state.theme)
+                    draw_engine_chip(mut v, "e5", .Choir, state.params.engine, state.theme)
+                }
+            }
+
+            // Preset stepper + LIVE MCP status badge.
+            v.row("preset", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_button(
+                    mut v,
+                    "prev_p",
+                    "",
+                    GlassButtonStyle { symbol: "chevron.left", accent: .Cyan },
+                    state.theme,
+                    AppMsg.PrevPreset,
+                )
+                glass_pill(mut v, "patch", state.theme, false, .Cyan) { mut v =>
+                    v.system_symbol("psym", "sparkles", 13.0, 11.0, 2u8, ui.IconTint.Color { color: pal.accent_cyan })
+                    let p_st = v.style(ui.Style {
+                        color: .Some(pal.text_primary)
+                        font: font_title(12.0)
+                        text_trim: .Cap
+                    })
+                    v.text("pname", state.params.preset_name, p_st)
+                }
+                glass_button(
+                    mut v,
+                    "next_p",
+                    "",
+                    GlassButtonStyle { symbol: "chevron.right", accent: .Cyan },
+                    state.theme,
+                    AppMsg.NextPreset,
+                )
+                glass_badge(mut v, "mcp", if mcp_active { "LIVE MCP" } else { "MCP IDLE" }, state.theme, .Violet, mcp_active)
+            }
+
+            // System telemetry + Dark/Light Liquid Glass toggle.
+            v.row("sys", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_badge(mut v, "sr", state.sample_rate_text, state.theme, .Emerald, false)
+                glass_button(
+                    mut v,
+                    "theme",
+                    if pal.dark { "Dark" } else { "Light" },
+                    GlassButtonStyle {
+                        symbol: if pal.dark { "moon.stars.fill" } else { "sun.max.fill" }
+                        accent: .Amber
+                    },
+                    state.theme,
+                    AppMsg.ToggleTheme,
+                )
+            }
+        }
+    }
+}
+
+priv fn register_global_shortcuts(mut v: ui.View<AppMsg>) {
+    v.key(ui.KeyIn.Space, ui.Mods {}, AppMsg.Seq(SequencerAction.TogglePlay))
+    v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, AppMsg.ToggleTheme)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, AppMsg.RequestQuit)
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 0u8 })
+    v.key(ui.KeyIn.Char { ch: 120u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 2u8 })
+    v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 4u8 })
+    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 5u8 })
+    v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 7u8 })
+    v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 9u8 })
+    v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods {}, AppMsg.KeyNoteOn { semitone: 11u8 })
+}
+
+/// Renders the complete live Pulse Apple Liquid Glass desktop studio (zero warm-frame heap allocs).
+pub fn draw_studio_app(state: AppState, mut v: ui.View<AppMsg>) {
+    let pal = studio_palette(state.theme)
+
+    v.stack("root", ui.Box.fill()) { mut v =>
+        register_global_shortcuts(mut v)
+
+        glass_backdrop(mut v, "backdrop", state.theme, 14.0, 10.0) { mut v =>
+            draw_app_header(mut v, state)
+
+            // Upper deck: 3-bank 2x4 Synth Engine knobs + flush-aligned Oscilloscope & Meters.
+            v.row("upper", ui.Box { w: .Fill, h: .Fixed { pt: 244.0 }, align: .Start, gap: 10.0 }) { mut v =>
+                glass_card(mut v, "synth_deck", state.theme, .Fill, .Fill, 12.0, 10.0) { mut v =>
+                    v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.system_symbol("sym", "slider.horizontal.3", 14.0, 11.5, 2u8, ui.IconTint.Color { color: pal.accent_cyan })
+                            let title_st = v.style(ui.Style {
+                                color: .Some(pal.text_secondary)
+                                font: font_section()
+                                text_trim: .Cap
+                            })
+                            v.text("title", "SYNTH ENGINE", title_st)
+                        }
+                        v.row("banks", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                            draw_bank_tab(mut v, "b0", .ToneFilter, state.active_bank, state.theme)
+                            draw_bank_tab(mut v, "b1", .AmpEnv, state.active_bank, state.theme)
+                            draw_bank_tab(mut v, "b2", .FxMaster, state.active_bank, state.theme)
+                        }
+                    }
+
+                    v.col("rows", ui.Box { w: .Fill, h: .Fill, justify: .SpaceEvenly, gap: 8.0 }) { mut v =>
+                        v.row("row_a", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceEvenly, gap: 8.0 }) { mut v =>
+                            draw_knob(mut v, "k0", state.ui_knobs[0u64], state.knob_drag, state.theme, map_app_knob)
+                            draw_knob(mut v, "k1", state.ui_knobs[1u64], state.knob_drag, state.theme, map_app_knob)
+                            draw_knob(mut v, "k2", state.ui_knobs[2u64], state.knob_drag, state.theme, map_app_knob)
+                            draw_knob(mut v, "k3", state.ui_knobs[3u64], state.knob_drag, state.theme, map_app_knob)
+                        }
+                        v.row("row_b", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceEvenly, gap: 8.0 }) { mut v =>
+                            draw_knob(mut v, "k4", state.ui_knobs[4u64], state.knob_drag, state.theme, map_app_knob)
+                            draw_knob(mut v, "k5", state.ui_knobs[5u64], state.knob_drag, state.theme, map_app_knob)
+                            draw_knob(mut v, "k6", state.ui_knobs[6u64], state.knob_drag, state.theme, map_app_knob)
+                            draw_knob(mut v, "k7", state.ui_knobs[7u64], state.knob_drag, state.theme, map_app_knob)
+                        }
+                    }
+                }
+
+                draw_scope_panel(mut v, "scope", state.ui_scope, state.theme, 376.0, 110.0)
+            }
+
+            // Middle deck: 5x16 Liquid Glass groovebox sequencer.
+            draw_sequencer_matrix(mut v, "seq", state.ui_seq, state.theme, map_app_seq)
+
+            // Lower deck: 2-octave playable Liquid Glass piano keyboard.
+            draw_keyboard(mut v, "kbd", state.ui_keys, state.theme, map_app_key)
+
+            // Bottom drawer: collapsible live Blood score inspector.
+            draw_code_drawer(mut v, "code", state.ui_drawer, state.code_lines.view_of(), state.theme, map_app_code)
+        }
+
+        // First-launch frosted Liquid Glass onboarding modal.
+        let ob_model = OnboardingModel { visible: state.onboarding_visible }
+        draw_onboarding(mut v, "onboarding", ob_model, state.theme, map_app_onboard)
+    }
+}

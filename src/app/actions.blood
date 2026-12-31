@@ -1,0 +1,387 @@
+/// Pure UI action reducer and computer-keyboard piano mapper bridging Pulse's Apple Liquid Glass
+/// controls with `AppState` and `SynthCmd` dispatch.
+namespace pulse
+
+/// Zero-allocation UI and runtime message type routed through `ui.app.Runner` and `ui.Scene`.
+@derive(Copy, Eq, Show)
+pub enum AppMsg {
+    Knob(KnobAction)
+    Seq(SequencerAction)
+    Key(KeyboardAction)
+    Code(CodeDrawerAction)
+    Onboard(OnboardingAction)
+    SelectBank { bank: KnobBank }
+    SelectEngine { kind: EngineKind }
+    PrevPreset
+    NextPreset
+    ToggleTheme
+    BpmDelta { delta: f32 }
+    SwingDelta { delta: f32 }
+    KeyNoteOn { semitone: u8 }
+    KeyNoteOff { semitone: u8 }
+    FrameTick
+    ControlWake
+    RequestQuit
+}
+
+/// Maps a computer keyboard character (`Z-M`, `Q-U`, and black-key sharps) to a `0..23` semitone.
+pub fn computer_key_semitone(ch: u32) -> Option<u8> {
+    let lo = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    match lo {
+        122u32 => .Some(0u8)   // z -> C
+        115u32 => .Some(1u8)   // s -> C#
+        120u32 => .Some(2u8)   // x -> D
+        100u32 => .Some(3u8)   // d -> D#
+        99u32 => .Some(4u8)    // c -> E
+        118u32 => .Some(5u8)   // v -> F
+        103u32 => .Some(6u8)   // g -> F#
+        98u32 => .Some(7u8)    // b -> G
+        104u32 => .Some(8u8)   // h -> G#
+        110u32 => .Some(9u8)   // n -> A
+        106u32 => .Some(10u8)  // j -> A#
+        109u32 => .Some(11u8)  // m -> B
+        113u32 => .Some(12u8)  // q -> C'
+        50u32 => .Some(13u8)   // 2 -> C#'
+        119u32 => .Some(14u8)  // w -> D'
+        51u32 => .Some(15u8)   // 3 -> D#'
+        101u32 => .Some(16u8)  // e -> E'
+        114u32 => .Some(17u8)  // r -> F'
+        53u32 => .Some(18u8)   // 5 -> F#'
+        116u32 => .Some(19u8)  // t -> G'
+        54u32 => .Some(20u8)   // 6 -> G#'
+        121u32 => .Some(21u8)  // y -> A'
+        55u32 => .Some(22u8)   // 7 -> A#'
+        117u32 => .Some(23u8)  // u -> B'
+        _ => .None
+    }
+}
+
+priv fn preset_index_of(name: str) -> Option<u64> {
+    let want = name.trim()
+    for i in 0u64..PRESET_COUNT {
+        if preset_at(i).name == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn apply_preset_index(mut state: AppState, idx: u64, on_audio: |move SynthCmd| -> ()) {
+    let wrapped = idx % PRESET_COUNT
+    let entry = preset_at(wrapped)
+    state.preset_index = wrapped
+    state.params = entry.params.clone()
+    state.sync_knob_texts()
+    state.sync_code_cache()
+    state.pending_haptic = true
+    state.set_toast("Preset: ${entry.name}")
+    state.push_log("Loaded preset ${entry.name} (${entry.params.engine.label()})")
+    on_audio(SynthCmd.SetParams { params: state.params.clone() })
+}
+
+priv fn apply_step_click(
+    mut state: AppState,
+    lane: u8,
+    step: u8,
+    accent_mode: bool,
+    on_audio: |move SynthCmd| -> (),
+) {
+    let s = (step.to_u64()) % SEQ_STEPS
+    if lane < 4u8 {
+        let dl = DrumLane.from_index(lane.to_u64())
+        let cur = match dl {
+            .Kick => state.sequencer.pattern.kick[s]
+            .Rim => state.sequencer.pattern.rim[s]
+            .Clap => state.sequencer.pattern.clap[s]
+            .Hat => state.sequencer.pattern.hat[s]
+        }
+        let next_lvl = if accent_mode {
+            sequencer_toggle_accent(if !cur.active { 0u8 } else if cur.accent { 2u8 } else { 1u8 })
+        } else {
+            sequencer_toggle_step(if !cur.active { 0u8 } else if cur.accent { 2u8 } else { 1u8 })
+        }
+        let active = next_lvl > 0u8
+        let accent = next_lvl >= 2u8
+        let vel: f32 = if accent { 1.0 } else { 0.82 }
+        state.sequencer.set_drum_step(dl, s, DrumStep { active, velocity: vel, accent })
+        if !state.lane_muted[lane.to_u64()] {
+            on_audio(SynthCmd.SetDrumStep { lane: dl, step: s.to_u8(), active, accent, velocity: vel })
+        }
+    } else if lane == 4u8 {
+        let cur = state.sequencer.pattern.synth[s]
+        let next_lvl = if accent_mode {
+            sequencer_toggle_accent(if !cur.active { 0u8 } else if cur.accent { 2u8 } else { 1u8 })
+        } else {
+            sequencer_toggle_step(if !cur.active { 0u8 } else if cur.accent { 2u8 } else { 1u8 })
+        }
+        let active = next_lvl > 0u8
+        let accent = next_lvl >= 2u8
+        let vel: f32 = if accent { 0.96 } else { 0.78 }
+        state.sequencer.set_synth_step(
+            s,
+            SynthStep {
+                active
+                degree: cur.degree
+                octave: cur.octave
+                velocity: vel
+                accent
+                gate_steps: cur.gate_steps
+            },
+        )
+        if !state.lane_muted[4u64] {
+            on_audio(
+                SynthCmd.SetSynthStep {
+                    step: s.to_u8()
+                    active
+                    degree: cur.degree
+                    octave: cur.octave
+                    accent
+                    velocity: vel
+                },
+            )
+        }
+    }
+    state.sync_sequencer_cache()
+    state.sync_code_cache()
+}
+
+priv fn clear_sequencer_pattern(mut state: AppState, on_audio: |move SynthCmd| -> ()) {
+    for s in 0u64..SEQ_STEPS {
+        state.sequencer.set_drum_step(.Kick, s, DrumStep { active: false })
+        state.sequencer.set_drum_step(.Rim, s, DrumStep { active: false })
+        state.sequencer.set_drum_step(.Clap, s, DrumStep { active: false })
+        state.sequencer.set_drum_step(.Hat, s, DrumStep { active: false })
+        let cur = state.sequencer.pattern.synth[s]
+        state.sequencer.set_synth_step(s, SynthStep { active: false, degree: cur.degree, octave: cur.octave })
+    }
+    state.sync_sequencer_cache()
+    state.sync_code_cache()
+    state.set_toast("Cleared 16-step pattern")
+    on_audio(SynthCmd.LoadPattern { pattern: state.effective_pattern() })
+}
+
+priv fn sync_note_bit(mut state: AppState, midi: u8, active: bool, is_agent: bool) {
+    let base = keyboard_midi_for_offset(state.base_octave, 0u8)
+    if midi >= base && midi - base < 24u8 {
+        let semi = midi - base
+        if is_agent {
+            state.agent_notes = keyboard_set_note(state.agent_notes, semi, active)
+        } else {
+            state.user_notes = keyboard_set_note(state.user_notes, semi, active)
+        }
+        state.sync_keyboard_cache()
+    }
+}
+
+/// Applies a live `AudioTelemetry` snapshot pulled from the background audio pump into `state`.
+pub fn apply_live_telemetry(mut state: AppState, move telem: AudioTelemetry) {
+    if state.demo_mode { return }
+    let step_now = telem.current_step.to_u64() % SEQ_STEPS
+    state.telemetry = move telem
+    state.sequencer.current_step = step_now
+    state.ui_seq.current_step = step_now.to_u8()
+    state.ui_seq.playing = state.telemetry.playing
+    state.sync_telemetry_texts()
+}
+
+/// Pure UI state reducer handling every studio control message and returning true when state changed.
+pub fn reduce_app_msg(
+    mut state: AppState,
+    msg: AppMsg,
+    now_ns: u64,
+    on_audio: |move SynthCmd| -> (),
+) -> bool {
+    if now_ns > state.now_ns {
+        state.now_ns = now_ns
+    }
+    match msg {
+        .Knob(action) => {
+            state.knob_drag.update(action)
+            match action {
+                .Set { id, value } => {
+                    let slot = id.to_u64()
+                    if slot < 8u64 {
+                        let pid = state.active_bank.params()[slot]
+                        state.params.set_normalized(pid, value)
+                        let phys = state.params.value(pid)
+                        state.sync_knob_slot(slot)
+                        state.sync_code_cache()
+                        on_audio(SynthCmd.SetParam { id: pid, value: phys })
+                    }
+                }
+                .Reset { id } => {
+                    let slot = id.to_u64()
+                    if slot < 8u64 {
+                        let pid = state.active_bank.params()[slot]
+                        let spec = param_spec(pid)
+                        state.params.set_value(pid, spec.default_val)
+                        state.sync_knob_slot(slot)
+                        state.pending_haptic = true
+                        state.sync_code_cache()
+                        on_audio(SynthCmd.SetParam { id: pid, value: spec.default_val })
+                    }
+                }
+                _ => ()
+            }
+            true
+        }
+        .Seq(action) => {
+            match action {
+                .ToggleStep { lane, step } => apply_step_click(mut state, lane, step, false, on_audio)
+                .ToggleAccent { lane, step } => apply_step_click(mut state, lane, step, true, on_audio)
+                .ToggleMute { lane } => {
+                    let ix = lane.to_u64()
+                    if ix < 5u64 {
+                        state.lane_muted[ix] = !state.lane_muted[ix]
+                        state.sync_sequencer_cache()
+                        on_audio(SynthCmd.LoadPattern { pattern: state.effective_pattern() })
+                    }
+                }
+                .TogglePlay => {
+                    let next_play = !state.sequencer.playing
+                    state.sequencer.set_playing(next_play)
+                    state.telemetry.playing = next_play
+                    state.ui_seq.playing = next_play
+                    state.pending_haptic = true
+                    state.push_log(if next_play { "Transport started" } else { "Transport stopped" })
+                    on_audio(SynthCmd.SetPlaying { playing: next_play })
+                }
+                .ClearPattern => clear_sequencer_pattern(mut state, on_audio)
+            }
+            true
+        }
+        .Key(action) => {
+            match action {
+                .NoteDown { midi } => {
+                    sync_note_bit(mut state, midi, true, false)
+                    on_audio(SynthCmd.NoteOn { midi, velocity: 0.86 })
+                }
+                .NoteUp { midi } => {
+                    sync_note_bit(mut state, midi, false, false)
+                    on_audio(SynthCmd.NoteOff { midi })
+                }
+                .OctaveDown => {
+                    if state.base_octave > 1i8 {
+                        state.base_octave = state.base_octave - 1i8
+                        state.user_notes = 0u32
+                        state.sync_keyboard_cache()
+                        state.pending_haptic = true
+                    }
+                }
+                .OctaveUp => {
+                    if state.base_octave < 5i8 {
+                        state.base_octave = state.base_octave + 1i8
+                        state.user_notes = 0u32
+                        state.sync_keyboard_cache()
+                        state.pending_haptic = true
+                    }
+                }
+            }
+            true
+        }
+        .Code(action) => {
+            match action {
+                .Toggle => {
+                    state.code_open = !state.code_open
+                    state.ui_drawer.open = state.code_open
+                }
+                .Copy => {
+                    state.copied_until_ns = state.now_ns + COPIED_BADGE_NS
+                    state.ui_drawer.copied = true
+                    state.pending_clipboard = .Some(state.code_text.clone())
+                    state.set_toast("Copied Blood score to clipboard")
+                }
+                .Export => {
+                    let slug = state.params.preset_name.replace(" ", "_")
+                    let out_path = "${slug}.blood"
+                    state.pending_export_path = .Some(out_path.clone())
+                    state.set_toast("Exported ${out_path}")
+                    state.push_log("Exported Blood score to ${out_path}")
+                }
+            }
+            true
+        }
+        .Onboard(action) => {
+            match action {
+                .Dismiss => {
+                    state.onboarding_visible = false
+                    state.push_log("Onboarding dismissed")
+                }
+            }
+            true
+        }
+        .SelectBank { bank } => {
+            if state.active_bank != bank {
+                state.active_bank = bank
+                state.knob_drag = KnobDrag.idle()
+                state.sync_knob_texts()
+                state.pending_haptic = true
+            }
+            true
+        }
+        .SelectEngine { kind } => {
+            if state.params.engine != kind {
+                state.params.engine = kind
+                state.sync_knob_texts()
+                state.sync_code_cache()
+                state.pending_haptic = true
+                state.set_toast("Engine: ${kind.label()}")
+                state.push_log("Switched synth engine to ${kind.label()}")
+                on_audio(SynthCmd.SetEngine { kind })
+            }
+            true
+        }
+        .PrevPreset => {
+            let next_ix = if state.preset_index == 0u64 { PRESET_COUNT - 1u64 } else { state.preset_index - 1u64 }
+            apply_preset_index(mut state, next_ix, on_audio)
+            true
+        }
+        .NextPreset => {
+            apply_preset_index(mut state, state.preset_index + 1u64, on_audio)
+            true
+        }
+        .ToggleTheme => {
+            state.theme = match state.theme {
+                .Dark => ui.tokens.Theme.Light
+                .Light => ui.tokens.Theme.Dark
+            }
+            state.pending_haptic = true
+            true
+        }
+        .BpmDelta { delta } => {
+            state.sequencer.set_bpm(state.sequencer.pattern.bpm + delta)
+            state.sync_sequencer_cache()
+            state.sync_code_cache()
+            on_audio(SynthCmd.SetBpm { bpm: state.sequencer.pattern.bpm })
+            true
+        }
+        .SwingDelta { delta } => {
+            state.sequencer.set_swing(state.sequencer.pattern.swing_pct + delta)
+            state.sync_sequencer_cache()
+            state.sync_code_cache()
+            on_audio(SynthCmd.SetSwing { swing_pct: state.sequencer.pattern.swing_pct })
+            true
+        }
+        .KeyNoteOn { semitone } => {
+            let midi = keyboard_midi_for_offset(state.base_octave, semitone)
+            sync_note_bit(mut state, midi, true, false)
+            on_audio(SynthCmd.NoteOn { midi, velocity: 0.86 })
+            true
+        }
+        .KeyNoteOff { semitone } => {
+            let midi = keyboard_midi_for_offset(state.base_octave, semitone)
+            sync_note_bit(mut state, midi, false, false)
+            on_audio(SynthCmd.NoteOff { midi })
+            true
+        }
+        .FrameTick => {
+            state.sync_live_pulses()
+            state.needs_animation_frames()
+        }
+        .ControlWake => true
+        .RequestQuit => {
+            state.quit_requested = true
+            true
+        }
+    }
+}

@@ -24,13 +24,43 @@ test "unknown flags return none" {
     assert(dispatch_flag("--bogus") == .None)
 }
 
-test "main dispatches arg 0 for help, version, default, and unknown flags" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        let code_default = main()
-        assert(code_default == 0)
-        assert(((try std.sys.Stdio.Capture.stdout_text()).ok() ?? "") == "pulse 0.1.0\n")
+test "cli parser handles launch, demo headless render, daemon, motion trace, and errors" {
+    let empty: [str; 0] = []
+    match parse_app_launch_args(empty) {
+        .Ok(CliIntent.Launch { cfg }) => assert(!cfg.demo && !cfg.headless_daemon && !cfg.light_theme),
+        _ => assert(false),
+    }
 
-        std.sys.Stdio.Capture.clear_stdout()
+    let render_args: [str; 5] = ["--demo", "--headless-render", "/tmp/out.png", "--theme", "light"]
+    match parse_app_launch_args(render_args) {
+        .Ok(CliIntent.Launch { cfg }) => {
+            assert(cfg.demo && cfg.light_theme)
+            assert(cfg.headless_render == .Some("/tmp/out.png"))
+        }
+        _ => assert(false),
+    }
+
+    let daemon_args: [str; 5] = ["--demo", "--headless-daemon", "--socket", "/tmp/p.sock", "--no-onboarding"]
+    match parse_app_launch_args(daemon_args) {
+        .Ok(CliIntent.Launch { cfg }) => {
+            assert(cfg.demo && cfg.headless_daemon && cfg.no_onboarding)
+            assert(cfg.socket_path == .Some("/tmp/p.sock"))
+        }
+        _ => assert(false),
+    }
+
+    let trace_args: [str; 2] = ["--demo", "--motion-trace"]
+    assert(parse_app_launch_args(trace_args) is .Ok(CliIntent.MotionTrace { .. }))
+
+    let bad_theme: [str; 2] = ["--theme", "neon"]
+    assert(parse_app_launch_args(bad_theme) is .Err(_))
+
+    let missing_path: [str; 1] = ["--headless-render"]
+    assert(parse_app_launch_args(missing_path) is .Err(_))
+}
+
+test "main dispatches version, help, motion trace, and unknown flags" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.push_arg("--version")
         let code_ver = main()
         assert(code_ver == 0)
@@ -43,6 +73,17 @@ test "main dispatches arg 0 for help, version, default, and unknown flags" {
         assert(code_help == 0)
         let help_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
         assert(help_out.contains("Usage:"))
+        assert(help_out.contains("--headless-render"))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--demo")
+        std.sys.Env.Test.push_arg("--motion-trace")
+        let code_trace = main()
+        assert(code_trace == 0)
+        let trace_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(trace_out.contains("\"frames\""))
+        assert(trace_out.contains("Crimson Moon"))
 
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()

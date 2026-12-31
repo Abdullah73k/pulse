@@ -251,7 +251,11 @@ pub fn draw_knob<Msg>(
     let cap_d = size * 0.55
 
     let lbl_col = if model.agent_pulse > 0.05 {
-        ui.Color.over_srgb(pal.accent_violet, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.35)
+        if pal.dark {
+            ui.Color.over_srgb(pal.accent_violet, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.35)
+        } else {
+            pal.accent_violet
+        }
     } else if dragging {
         acc
     } else {

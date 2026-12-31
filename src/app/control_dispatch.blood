@@ -1,0 +1,369 @@
+/// Typed JSON payloads and live `ControlCmd` IPC command dispatcher for Pulse's local control socket.
+namespace pulse
+
+@derive(std.Json)
+priv struct StatusPayload {
+    version: str
+    preset: str
+    engine: str
+    playing: bool
+    bpm: f32
+    swing_pct: f32
+    voices: u32
+    current_step: u32
+    theme: str
+    sample_rate: u32
+    underruns: u64
+    demo: bool
+    onboarding: bool
+}
+
+@derive(std.Json)
+priv struct ParamEntryPayload {
+    key: str
+    label: str
+    section: str
+    unit: str
+    value: f32
+    normalized: f32
+    formatted: str
+    min_val: f32
+    max_val: f32
+}
+
+@derive(std.Json)
+priv struct ParamListPayload {
+    params: Vec<ParamEntryPayload>
+}
+
+@derive(std.Json)
+priv struct PresetSummaryPayload {
+    name: str
+    engine: str
+    category: str
+    description: str
+}
+
+@derive(std.Json)
+priv struct PresetListPayload {
+    presets: Vec<PresetSummaryPayload>
+}
+
+@derive(std.Json)
+priv struct InspectPayload {
+    status: StatusPayload
+    window_w: f32
+    window_h: f32
+    active_bank: str
+    code_open: bool
+    chord: str
+    user_notes_mask: u32
+    agent_notes_mask: u32
+    agent_active: bool
+    peak_l: f32
+    peak_r: f32
+    rms_l: f32
+    rms_r: f32
+    lufs: f32
+    stems: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct ScreenshotPayload {
+    path: str
+    saved: bool
+}
+
+@derive(std.Json)
+priv struct BloodExportPayload {
+    preset: str
+    engine: str
+    lines: u64
+    code: str
+}
+
+@derive(std.Json)
+priv struct LogsPayload {
+    entries: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AckPayload {
+    ok: bool
+    detail: str
+}
+
+priv fn build_status_payload(state: AppState) -> StatusPayload {
+    StatusPayload {
+        version: "0.1.0"
+        preset: state.params.preset_name.clone()
+        engine: state.params.engine.name()
+        playing: state.sequencer.playing
+        bpm: state.sequencer.pattern.bpm
+        swing_pct: state.sequencer.pattern.swing_pct
+        voices: state.telemetry.active_voices
+        current_step: state.sequencer.current_step.to_u32()
+        theme: if state.theme is .Dark { "dark" } else { "light" }
+        sample_rate: state.telemetry.sample_rate
+        underruns: state.telemetry.underruns
+        demo: state.demo_mode
+        onboarding: state.onboarding_visible
+    }
+}
+
+priv fn build_param_entry(params: SynthParams, id: ParamId) -> ParamEntryPayload {
+    let spec = param_spec(id)
+    ParamEntryPayload {
+        key: spec.key
+        label: spec.label
+        section: spec.section.label()
+        unit: spec.unit
+        value: params.value(id)
+        normalized: params.normalized(id)
+        formatted: params.format_value(id)
+        min_val: spec.min_val
+        max_val: spec.max_val
+    }
+}
+
+priv fn parse_control_lane(raw: str) -> Option<u8> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "kick" { return .Some(0u8) }
+    if lower == "rim" || lower == "snare" { return .Some(1u8) }
+    if lower == "clap" { return .Some(2u8) }
+    if lower == "hat" || lower == "hihat" { return .Some(3u8) }
+    if lower == "synth" || lower == "lead" || lower == "bass" { return .Some(4u8) }
+    .None
+}
+
+/// Executes one typed `ControlCmd` against `state`, returning a versioned `ControlReply`.
+pub fn handle_control_cmd(
+    mut state: AppState,
+    cmd: ControlCmd,
+    now_ns: u64,
+    on_audio: |move SynthCmd| -> (),
+    on_screenshot: |str| -> bool,
+) -> ControlReply {
+    if now_ns > state.now_ns {
+        state.now_ns = now_ns
+    }
+    match cmd {
+        .Status => control_reply_ok(std.json.encode(build_status_payload(state)))
+        .Inspect => {
+            let stems_vec: Vec<f32> = [
+                state.telemetry.stems[0u64],
+                state.telemetry.stems[1u64],
+                state.telemetry.stems[2u64],
+                state.telemetry.stems[3u64],
+                state.telemetry.stems[4u64],
+                state.telemetry.stems[5u64],
+            ]
+            let payload = InspectPayload {
+                status: build_status_payload(state)
+                window_w: state.last_win_w
+                window_h: state.last_win_h
+                active_bank: state.active_bank.label()
+                code_open: state.code_open
+                chord: state.chord_text.clone()
+                user_notes_mask: state.user_notes
+                agent_notes_mask: state.agent_notes
+                agent_active: state.is_agent_active()
+                peak_l: state.telemetry.peak_l
+                peak_r: state.telemetry.peak_r
+                rms_l: state.telemetry.rms_l
+                rms_r: state.telemetry.rms_r
+                lufs: state.telemetry.lufs_est
+                stems: stems_vec
+            }
+            control_reply_ok(std.json.encode(payload))
+        }
+        .Screenshot { path } => {
+            if path.is_empty() {
+                return control_reply_fail("screenshot path cannot be empty")
+            }
+            let saved = on_screenshot(path)
+            if saved {
+                state.push_log("Screenshot saved to ${path}")
+                control_reply_ok(std.json.encode(ScreenshotPayload { path: path.clone(), saved: true }))
+            } else {
+                control_reply_fail("failed to capture screenshot to ${path}")
+            }
+        }
+        .ListParams => {
+            let ids = all_param_ids()
+            let entries: Vec<ParamEntryPayload> = []
+            for i in 0u64..PARAM_COUNT {
+                entries.push(build_param_entry(state.params, ids[i]))
+            }
+            control_reply_ok(std.json.encode(ParamListPayload { params: entries }))
+        }
+        .GetParam { name } => {
+            let pid = match param_from_key(name) {
+                .Some(id) => id
+                .None => return control_reply_fail("unknown parameter: ${name}")
+            }
+            control_reply_ok(std.json.encode(build_param_entry(state.params, pid)))
+        }
+        .SetParam { name, value, source } => {
+            let pid = match param_from_key(name) {
+                .Some(id) => id
+                .None => return control_reply_fail("unknown parameter: ${name}")
+            }
+            let val_f32 = value.to_f32()
+            state.params.set_value(pid, val_f32)
+            let clamped = state.params.value(pid)
+            if source != "user" {
+                let ts = if state.now_ns == 0u64 { 1u64 } else { state.now_ns }
+                state.agent_mod_ns[param_index(pid)] = ts
+                state.agent_active_ns = ts
+            }
+            state.sync_knob_texts()
+            state.sync_code_cache()
+            state.push_log("SetParam ${name}=${clamped} (${source})")
+            on_audio(SynthCmd.SetParam { id: pid, value: clamped })
+            control_reply_ok(std.json.encode(build_param_entry(state.params, pid)))
+        }
+        .ListPresets => {
+            let items: Vec<PresetSummaryPayload> = []
+            for i in 0u64..PRESET_COUNT {
+                let e = preset_at(i)
+                items.push(PresetSummaryPayload {
+                    name: e.name
+                    engine: e.params.engine.name()
+                    category: e.category
+                    description: e.description
+                })
+            }
+            control_reply_ok(std.json.encode(PresetListPayload { presets: items }))
+        }
+        .LoadPreset { name } => {
+            let entry = match preset_by_name(name) {
+                .Some(e) => e
+                .None => return control_reply_fail("unknown preset: ${name}")
+            }
+            if preset_index_of(entry.name) is .Some(ix) {
+                state.preset_index = ix
+            }
+            state.params = entry.params.clone()
+            let ts = if state.now_ns == 0u64 { 1u64 } else { state.now_ns }
+            state.agent_active_ns = ts
+            state.sync_knob_texts()
+            state.sync_code_cache()
+            state.push_log("LoadPreset ${entry.name}")
+            on_audio(SynthCmd.SetParams { params: state.params.clone() })
+            control_reply_ok(std.json.encode(PresetSummaryPayload {
+                name: entry.name
+                engine: entry.params.engine.name()
+                category: entry.category
+                description: entry.description
+            }))
+        }
+        .NoteOn { midi, velocity } => {
+            let vel = ui.clamp01(velocity)
+            let eff_vel = if vel < 0.05 { 0.85 } else { vel }
+            let ts = if state.now_ns == 0u64 { 1u64 } else { state.now_ns }
+            state.agent_active_ns = ts
+            sync_note_bit(mut state, midi, true, true)
+            on_audio(SynthCmd.NoteOn { midi, velocity: eff_vel })
+            control_reply_ok(std.json.encode(AckPayload { ok: true, detail: "note_on ${midi}" }))
+        }
+        .NoteOff { midi } => {
+            sync_note_bit(mut state, midi, false, true)
+            on_audio(SynthCmd.NoteOff { midi })
+            control_reply_ok(std.json.encode(AckPayload { ok: true, detail: "note_off ${midi}" }))
+        }
+        .AllNotesOff => {
+            state.user_notes = 0u32
+            state.agent_notes = 0u32
+            state.sync_keyboard_cache()
+            on_audio(SynthCmd.AllNotesOff)
+            control_reply_ok(std.json.encode(AckPayload { ok: true, detail: "all_notes_off" }))
+        }
+        .SetStep { lane, step, active, note, velocity } => {
+            let lane_ix = match parse_control_lane(lane) {
+                .Some(ix) => ix
+                .None => return control_reply_fail("unknown sequencer lane: ${lane}")
+            }
+            let s = (step.to_u64()) % SEQ_STEPS
+            let accent = velocity >= 0.92
+            if lane_ix < 4u8 {
+                let dl = DrumLane.from_index(lane_ix.to_u64())
+                state.sequencer.set_drum_step(dl, s, DrumStep { active, velocity, accent })
+                if !state.lane_muted[lane_ix.to_u64()] {
+                    on_audio(SynthCmd.SetDrumStep { lane: dl, step: s.to_u8(), active, accent, velocity })
+                }
+            } else {
+                let cur = state.sequencer.pattern.synth[s]
+                let oct = match note {
+                    .Some(m) => (m.to_i32() / 12) - 1
+                    .None => cur.octave
+                }
+                let deg = match note {
+                    .Some(m) => ((m % 12u8) % 7u8) + 1u8
+                    .None => cur.degree
+                }
+                state.sequencer.set_synth_step(
+                    s,
+                    SynthStep { active, degree: deg, octave: oct, velocity, accent, gate_steps: cur.gate_steps },
+                )
+                if !state.lane_muted[4u64] {
+                    on_audio(SynthCmd.SetSynthStep { step: s.to_u8(), active, degree: deg, octave: oct, accent, velocity })
+                }
+            }
+            let ts = if state.now_ns == 0u64 { 1u64 } else { state.now_ns }
+            state.agent_active_ns = ts
+            state.sync_sequencer_cache()
+            state.sync_code_cache()
+            control_reply_ok(std.json.encode(AckPayload { ok: true, detail: "step ${lane}:${s}" }))
+        }
+        .SetTransport { playing, bpm, swing } => {
+            if bpm is .Some(b) {
+                state.sequencer.set_bpm(b)
+                on_audio(SynthCmd.SetBpm { bpm: state.sequencer.pattern.bpm })
+            }
+            if swing is .Some(sw) {
+                let pct = if sw <= 1.0 { 50.0 + sw * 22.0 } else { sw }
+                state.sequencer.set_swing(pct)
+                on_audio(SynthCmd.SetSwing { swing_pct: state.sequencer.pattern.swing_pct })
+            }
+            if playing is .Some(p) {
+                state.sequencer.set_playing(p)
+                state.telemetry.playing = p
+                on_audio(SynthCmd.SetPlaying { playing: p })
+            }
+            state.sync_sequencer_cache()
+            state.sync_code_cache()
+            control_reply_ok(std.json.encode(build_status_payload(state)))
+        }
+        .RunQa { bars } => {
+            control_reply_fail("RunQa (${bars} bars) is handled by CLI/PR #8 QA pipeline")
+        }
+        .RenderWav { path, bars } => {
+            control_reply_fail("RenderWav (${path}, ${bars} bars) is handled by CLI/PR #8 WAV pipeline")
+        }
+        .ExportBlood => {
+            let payload = BloodExportPayload {
+                preset: state.params.preset_name.clone()
+                engine: state.params.engine.name()
+                lines: state.code_lines.len()
+                code: state.code_text.clone()
+            }
+            control_reply_ok(std.json.encode(payload))
+        }
+        .Logs { limit } => {
+            let max_n = if limit == 0u32 { 50u64 } else { limit.to_u64() }
+            let total = state.logs.len()
+            let start = if total > max_n { total - max_n } else { 0u64 }
+            let out: Vec<str> = []
+            for i in start..total {
+                out.push(state.logs[i].clone())
+            }
+            control_reply_ok(std.json.encode(LogsPayload { entries: out }))
+        }
+        .Quit => {
+            state.quit_requested = true
+            state.push_log("Quit requested via control IPC")
+            control_reply_ok(std.json.encode(AckPayload { ok: true, detail: "quitting" }))
+        }
+    }
+}

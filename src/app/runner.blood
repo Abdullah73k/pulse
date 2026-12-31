@@ -1,0 +1,354 @@
+/// Desktop and headless application runners powered by `ui.app.Runner<ui.app.Main, AppMsg>`,
+/// zero-polling `Shell.fd` control IPC wakeup, background CoreAudio pump, and deterministic demo tools.
+namespace pulse
+
+pub const STUDIO_WIN_W: f32 = 1260.0
+pub const STUDIO_WIN_H: f32 = 960.0
+pub const STUDIO_MIN_W: f32 = 980.0
+pub const STUDIO_MIN_H: f32 = 700.0
+
+@derive(Copy, std.Json)
+priv struct MotionTraceFrame {
+    frame: u64
+    now_ms: u64
+    cutoff_norm: f32
+    agent_halo: f32
+    drawer_open: bool
+}
+
+@derive(std.Json)
+priv struct MotionTraceReport {
+    preset: str
+    frames: Vec<MotionTraceFrame>
+}
+
+@derive(std.Json)
+priv struct DaemonReadyPayload {
+    ready: bool
+    socket: str
+    demo: bool
+    headless: bool
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let line = "${text}\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+/// Runs `--demo --motion-trace`: deterministic 12-frame spring & AI-halo trace printed as JSON.
+pub fn run_motion_trace(config: LaunchConfig) -> u8 needs { std.sys.Stdio } {
+    let state = AppState.for_launch(LaunchConfig { demo: true, no_onboarding: true, light_theme: config.light_theme })
+    let scene = ui.Scene.open<AppMsg>(512u64, STUDIO_WIN_W, STUDIO_WIN_H)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 7.0 }
+    let frames: Vec<MotionTraceFrame> = []
+
+    let _ = handle_control_cmd(
+        mut state,
+        ControlCmd.SetParam { name: "cutoff", value: 4200.0, source: "mcp" },
+        1_000_000_000u64,
+        |move _cmd: SynthCmd| -> () { () },
+        |_p| -> bool { false },
+    )
+    for fi in 0u64..12u64 {
+        let now_ns = 1_000_000_000u64 + fi * 16_666_667u64
+        if fi == 6u64 {
+            let _ = reduce_app_msg(mut state, AppMsg.Code(CodeDrawerAction.Toggle), now_ns, |move _c: SynthCmd| -> () { () })
+        } else {
+            let _ = reduce_app_msg(mut state, AppMsg.FrameTick, now_ns, |move _c: SynthCmd| -> () { () })
+        }
+        scene.input_with(
+            mut state,
+            .Tick { now_ns },
+            draw_studio_app,
+            |mut s: AppState, move m: AppMsg, move cmds: ui.Cmds<AppMsg>| -> ui.Cmds<AppMsg> {
+                let _ = reduce_app_msg(mut s, m, now_ns, |move _c: SynthCmd| -> () { () })
+                move cmds
+            },
+        )
+        let _ = scene.step_with(state, mut sh, text, draw_studio_app)
+        frames.push(MotionTraceFrame {
+            frame: fi
+            now_ms: (fi * 16_666_667u64) / 1_000_000u64
+            cutoff_norm: state.params.normalized(.CutoffHz)
+            agent_halo: state.agent_halo_for(.CutoffHz)
+            drawer_open: state.code_open
+        })
+    }
+    let report = MotionTraceReport {
+        preset: state.params.preset_name.clone()
+        frames
+    }
+    write_stdout_line(std.json.encode(report))
+    0u8
+}
+
+/// Runs `--demo --headless-render <out.png>`: renders the studio offscreen via Retina 2x Metal.
+pub fn run_headless_render(config: LaunchConfig, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    if out_path.is_empty() {
+        std.sys.Stdio.eprintln("pulse: --headless-render requires an output PNG path")
+        return 2u8
+    }
+    let state = AppState.for_launch(config)
+    let sh = ui.Window.open(
+        STUDIO_WIN_W,
+        STUDIO_WIN_H,
+        "Pulse — Liquid Glass Studio",
+        state.theme,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("pulse: failed to open headless Metal surface")
+        return 1u8
+    }
+    defer sh.close()
+
+    let scene = ui.Scene.open<AppMsg>(512u64, STUDIO_WIN_W, STUDIO_WIN_H)
+    let kind = scene.step_host_with(state, mut sh, draw_studio_app)
+    if kind is ui.engine.FrameKind.Idle {
+        std.sys.Stdio.eprintln("pulse: offscreen Metal frame produced idle result")
+        return 1u8
+    }
+    let gpu_us = sh.present_offscreen(mut scene, kind, false)
+    if gpu_us == 0u64 || !sh.screenshot(out_path) {
+        std.sys.Stdio.eprintln("pulse: failed to write screenshot to ${out_path}")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn apply_window_glass_and_effects(
+    mut runner: ui.app.Runner<ui.app.Main, AppMsg>,
+    mut state: AppState,
+    mut last_glass_dark: bool,
+    mut glass_applied: bool,
+) needs { ui.WindowHost, std.sys.Fs } {
+    let want_dark = state.theme is ui.tokens.Theme.Dark
+    let need_glass = !glass_applied || want_dark != last_glass_dark
+    let need_haptic = state.pending_haptic
+    let clip_opt = move state.pending_clipboard
+    state.pending_clipboard = .None
+    let export_opt = move state.pending_export_path
+    state.pending_export_path = .None
+    state.pending_haptic = false
+
+    if need_glass || need_haptic || (clip_opt is .Some(_)) {
+        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+            if need_glass && win.has_cap(ui.CAP_GLASS) {
+                let _ = win.set_glass(studio_glass_knobs(state.theme, RADIUS_CARD))
+                last_glass_dark = want_dark
+                glass_applied = true
+            }
+            if need_haptic {
+                let _ = win.haptic(ui.HAPTIC_ALIGNMENT)
+            }
+            if clip_opt is .Some(text) {
+                let _ = win.clipboard_write(text)
+            }
+        }
+    }
+    if export_opt is .Some(path) {
+        let raw = std.bytes.of_str(state.code_text)
+        match try std.sys.Fs.write(path, raw) {
+            .Ok(_) => ()
+            .Err(_) => state.push_log("Failed to write exported score: ${path}")
+        }
+    }
+}
+
+priv fn control_server_fds(srv_opt: Option<ControlServer>) -> (i32, i32) {
+    match srv_opt {
+        .Some(s) => (control_server_listener_fd(s), control_server_wake_fd(s))
+        .None => (-1i32, -1i32)
+    }
+}
+
+priv fn drain_control_server(
+    mut runner: ui.app.Runner<ui.app.Main, AppMsg>,
+    mut state: AppState,
+    bridge: AudioBridge,
+    srv_opt: Option<ControlServer>,
+    now_ns: u64,
+) -> bool needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    match srv_opt {
+        .None => false
+        .Some(srv) => {
+            let _ = control_server_drain_wake(srv)
+            let served = control_server_serve_pending(srv, 8u64, 500u64, |req: ControlRequest| -> ControlReply {
+                handle_control_cmd(
+                    mut state,
+                    req.cmd,
+                    now_ns,
+                    |move cmd: SynthCmd| -> () { let _ = bridge.send(move cmd) },
+                    |shot_path: str| -> bool {
+                        let captured = false
+                        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+                            captured = win.screenshot(shot_path)
+                        }
+                        captured
+                    },
+                )
+            })
+            served > 0u64
+        }
+    }
+}
+
+/// Runs the interactive macOS Liquid Glass desktop app OR `--demo --headless-daemon` with
+/// zero-polling `Shell.fd` control IPC wakeup and a dedicated background CoreAudio pump.
+pub fn run_desktop_or_daemon(config: LaunchConfig) -> u8 needs {
+    ui.WindowHost, AudioService, AppServices, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let headless = config.headless_daemon || AppServices.is_headless()
+    let state = AppState.for_launch(config)
+    let bridge = AudioBridge.new(state.telemetry)
+    defer AudioBridge.close(move bridge)
+    let initial_params = state.params.clone()
+    let initial_pattern = state.effective_pattern()
+    let initial_playing = state.sequencer.playing
+
+    let srv_opt: Option<ControlServer> = if AppServices.allow_control_socket() {
+        let sock_path = AppServices.resolve_socket_path(config.socket_path)
+        match control_server_open(sock_path) {
+            .Ok(s) => {
+                let bound = control_server_path(s)
+                state.push_log("Control socket ready at ${bound}")
+                if headless {
+                    write_stdout_line(std.json.encode(DaemonReadyPayload {
+                        ready: true
+                        socket: bound
+                        demo: config.demo
+                        headless: true
+                    }))
+                }
+                .Some(move s)
+            }
+            .Err(err) => {
+                if headless {
+                    std.sys.Stdio.eprintln("pulse: failed to bind headless control socket at ${sock_path}: ${err}")
+                    return 1u8
+                }
+                state.push_log("Control socket unavailable (running standalone)")
+                .None
+            }
+        }
+    } else {
+        if headless {
+            std.sys.Stdio.eprintln("pulse: headless daemon requires control socket support")
+            return 1u8
+        }
+        .None
+    }
+    defer {
+        if move srv_opt is .Some(s) {
+            control_server_close(move s)
+        }
+    }
+
+    let (listener_fd, wake_fd) = control_server_fds(srv_opt)
+    let cmd_ch_bg = bridge.cmd_ch
+    let telem_bg = bridge.telemetry
+
+    scope {
+        let audio_task = fork {
+            run_audio_pump(cmd_ch_bg, telem_bg, initial_params, initial_pattern, initial_playing)
+        }
+
+        let runner = if headless {
+            ui.app.Runner.open_headless<ui.app.Main, AppMsg>(ui.BackingScale.Retina2x)
+        } else {
+            ui.app.Runner.open<ui.app.Main, AppMsg>()
+        }
+        defer runner.close()
+        runner.set_quit_policy(ui.app.QuitPolicy.LastWindowClosed)
+
+        let last_glass_dark = state.theme is ui.tokens.Theme.Dark
+        let glass_applied = false
+
+        while !state.quit_requested {
+            let alive = runner.next(
+                mut state,
+                |s: AppState, mut sh: ui.app.Shell<ui.app.Main, AppMsg>| -> () {
+                    let spec = ui.app.WindowSpec {
+                        kind: .Standard {
+                            initial_size: ui.Size.new(STUDIO_WIN_W, STUDIO_WIN_H)
+                            min: .Some(ui.Size.new(STUDIO_MIN_W, STUDIO_MIN_H))
+                            close: .Close
+                            visible: true
+                        }
+                        theme: s.theme
+                        capacity: 512u64
+                    }
+                    sh.window_with(ui.app.MAIN, "Pulse — Liquid Glass Synth", spec)
+                    sh.on_close(AppMsg.RequestQuit)
+                    sh.on_quit(AppMsg.RequestQuit)
+                    if listener_fd >= 0i32 {
+                        sh.fd(listener_fd, AppMsg.ControlWake)
+                    }
+                    if wake_fd >= 0i32 {
+                        sh.fd(wake_fd, AppMsg.ControlWake)
+                    }
+                    if s.needs_animation_frames() {
+                        sh.frame()
+                    }
+                },
+                |_wid: ui.app.Main, s: AppState, mut v: ui.View<AppMsg>| -> () {
+                    draw_studio_app(s, mut v)
+                },
+                |mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>| -> () {
+                    let now_ns = std.sys.Clock.now()
+                    if msg is AppMsg.RequestQuit {
+                        s.quit_requested = true
+                        cmds.quit()
+                    } else {
+                        let _ = reduce_app_msg(mut s, msg, now_ns, |move cmd: SynthCmd| -> () {
+                            let _ = bridge.send(move cmd)
+                        })
+                    }
+                },
+            )
+            if !alive || state.quit_requested {
+                break
+            }
+
+            let now_ns = std.sys.Clock.now()
+            if bridge.read_telemetry() is .Some(t) {
+                apply_live_telemetry(mut state, move t)
+            }
+            let _ = reduce_app_msg(mut state, AppMsg.FrameTick, now_ns, |move cmd: SynthCmd| -> () {
+                let _ = bridge.send(move cmd)
+            })
+            if drain_control_server(mut runner, mut state, bridge, srv_opt, now_ns) {
+                runner.invalidate(ui.app.MAIN)
+            }
+            if state.quit_requested {
+                runner.request_quit()
+                break
+            }
+            if runner.window(ui.app.MAIN) is .Some(winfo) {
+                state.last_win_w = winfo.w
+                state.last_win_h = winfo.h
+            }
+            apply_window_glass_and_effects(mut runner, mut state, mut last_glass_dark, mut glass_applied)
+        }
+
+        let _ = bridge.send(SynthCmd.Shutdown)
+        std.tasks.Task.join_ok(move audio_task)
+    }
+
+    0u8
+}
+
+/// Top-level app entry dispatching headless-render, motion-trace, headless-daemon, or desktop GUI.
+pub fn run_pulse_app(config: LaunchConfig) -> u8 needs {
+    ui.WindowHost, AudioService, AppServices, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    if config.motion_trace {
+        return run_motion_trace(config)
+    }
+    if config.headless_render is .Some(path) {
+        return run_headless_render(config, path)
+    }
+    run_desktop_or_daemon(config)
+}
