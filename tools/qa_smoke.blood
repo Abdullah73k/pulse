@@ -1,0 +1,399 @@
+/// Pure-Blood headless E2E smoke test for Pulse's unified single binary.
+///
+/// Spawns `.build/pulse --demo --headless-daemon`, drives it over its hardened Unix-domain
+/// control socket (`status`, `set`, `step`, `inspect`, `get`, `screenshot`, `qa`, `render`,
+/// `export-blood`), exercises live stdio MCP (`initialize`, `notifications/initialized`,
+/// `tools/list`, `tools/call`), verifies clean `quit` + socket unlink, and removes temp files.
+///
+/// Run via `blood run tools/qa_smoke.blood` (after `./scripts/build.sh --unsigned`).
+namespace pulse_qa_smoke
+
+priv const DEFAULT_BIN: str = ".build/pulse"
+priv const READY_TIMEOUT_NS: u64 = 10_000_000_000
+priv const CMD_TIMEOUT_NS: u64 = 20_000_000_000
+priv const QUIT_TIMEOUT_NS: u64 = 5_000_000_000
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn make_command(program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns,
+    }
+}
+
+priv fn run_cmd(program: str, args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = make_command(program, args, CMD_TIMEOUT_NS)
+    try {
+        .Ok(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            .Err("command exited non-zero: stderr='${output.stderr}' stdout='${output.stdout}'")
+        }
+        std.sys.IoError { .. } => .Err("failed to spawn or timed out running '$program'")
+    }
+}
+
+priv fn run_ctl(bin: str, sock: str, tail: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["ctl", "--socket", sock.clone()]
+    for i in 0..tail.len() {
+        args.push(tail[i].clone())
+    }
+    let out = match run_cmd(bin, args) {
+        .Ok(o) => o,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(out.stdout)
+}
+
+priv fn read_line_with_timeout(
+    mut child: std.sys.IoChild,
+    timeout_ns: u64,
+) -> Result<str, str> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let view = buf.view_of()
+        for i in 0..view.len() {
+            if view[i] == '\n' {
+                let raw = (try std.text.from_utf8_slice(view[0..i])).ok() ?? ""
+                return .Ok(raw)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err("timed out waiting for headless daemon readiness line")
+        }
+        let rem = deadline - now
+        let slice_ns = if rem > 250_000_000u64 { 250_000_000u64 } else { rem }
+        match try child.read_stdout_within(mut buf, slice_ns) {
+            .Ok(0) => {
+                if (try child.try_wait()) is .Ok(.Some(_)) {
+                    let err_buf = std.bytes.Bytes.new()
+                    let _ = try child.read_stderr_within(mut err_buf, 100_000_000u64)
+                    let err_txt = err_buf.into_str_lossy()
+                    return .Err("headless daemon exited before printing readiness JSON: $err_txt")
+                }
+            }
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    .Err("unreachable readiness loop exit")
+}
+
+priv fn verify_png_file(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("screenshot file missing or unreadable: $path"),
+    }
+    if bytes.len() < 24 {
+        return .Err("screenshot PNG too small (${bytes.len()} bytes): $path")
+    }
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0..8 {
+        if bytes[i] != sig[i] {
+            return .Err("invalid PNG header byte $i in $path")
+        }
+    }
+    .Ok(bytes.len())
+}
+
+priv fn verify_wav_file(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("WAV file missing or unreadable: $path"),
+    }
+    if bytes.len() < 44 {
+        return .Err("WAV file too small (${bytes.len()} bytes): $path")
+    }
+    if bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' {
+        return .Err("missing RIFF header in $path")
+    }
+    if bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E' {
+        return .Err("missing WAVE header in $path")
+    }
+    .Ok(bytes.len())
+}
+
+priv fn verify_live_mcp(bin: str, sock: str) -> Result<(), str> needs { std.sys.Process } {
+    let mcp_args: Vec<str> = ["mcp", "--socket", sock.clone()]
+    let cmd = make_command(bin, mcp_args, CMD_TIMEOUT_NS)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => move c,
+        .Err(_) => return .Err("failed to spawn '$bin mcp --socket $sock'"),
+    }
+
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"qa-smoke\",\"version\":\"0.1.0\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"pulse_set_param\",\"arguments\":{\"name\":\"cutoff_hz\",\"value\":5200}}}\n"
+    let req_bytes = std.bytes.of_str(reqs)
+    match try child.write_all(req_bytes.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => {
+            child.abort()
+            return .Err("failed writing JSON-RPC requests to pulse mcp stdin")
+        }
+    }
+    child.close_stdin()
+
+    let out = match try child.close() {
+        .Ok(o) => o,
+        .Err(_) => return .Err("failed collecting pulse mcp output"),
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        return .Err("pulse mcp exited non-zero: stderr='${out.stderr}'")
+    }
+    if !out.stdout.contains("\"id\":1") || !out.stdout.contains("\"protocolVersion\"") {
+        return .Err("pulse mcp initialize response missing protocolVersion: ${out.stdout}")
+    }
+    if !out.stdout.contains("\"id\":2") || !out.stdout.contains("pulse_set_param") {
+        return .Err("pulse mcp tools/list missing pulse_set_param: ${out.stdout}")
+    }
+    if !out.stdout.contains("\"id\":3") || !out.stdout.contains("5.2 kHz") {
+        return .Err("pulse mcp pulse_set_param response missing 5.2 kHz confirmation: ${out.stdout}")
+    }
+    if out.stdout.contains("\"isError\":true") {
+        return .Err("pulse mcp reported tool error: ${out.stdout}")
+    }
+    .Ok(())
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn run_smoke(bin: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    match try std.sys.Fs.stat(bin) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("binary not found at '$bin' (run ./scripts/build.sh --unsigned first)"),
+    }
+
+    let tag = std.sys.Clock.now()
+    let sock = "/tmp/pulse-qa-smoke-$tag.sock"
+    let png_path = "/tmp/pulse-qa-smoke-$tag.png"
+    let wav_path = "/tmp/pulse-qa-smoke-$tag.wav"
+    remove_best_effort(sock)
+    remove_best_effort(png_path)
+    remove_best_effort(wav_path)
+
+    let daemon_args: Vec<str> = [
+        "--demo",
+        "--no-onboarding",
+        "--headless-daemon",
+        "--socket",
+        sock.clone(),
+    ]
+    let daemon_cmd = make_command(bin, daemon_args, 0)
+    let daemon = match try std.sys.spawn_io(daemon_cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => move c,
+        .Err(_) => return .Err("failed to spawn headless daemon '$bin'"),
+    }
+
+    let ready_line = match read_line_with_timeout(mut daemon, READY_TIMEOUT_NS) {
+        .Ok(line) => line,
+        .Err(msg) => {
+            daemon.abort()
+            remove_best_effort(sock)
+            return .Err(msg)
+        }
+    }
+    if !ready_line.contains("\"ready\":true") || !ready_line.contains(sock) {
+        daemon.abort()
+        remove_best_effort(sock)
+        return .Err("unexpected readiness JSON: $ready_line")
+    }
+
+    let failed: Option<str> = .None
+
+    // 1. status
+    if failed is .None {
+        let st_args: [str; 1] = ["status"]
+        match run_ctl(bin, sock, st_args) {
+            .Ok(out) => {
+                if !out.contains("\"demo\":true") || !out.contains("\"version\":") {
+                    failed = .Some("ctl status missing expected fields: $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl status: $e"),
+        }
+    }
+
+    // 2. set cutoff_hz 4200
+    if failed is .None {
+        let set_args: [str; 3] = ["set", "cutoff_hz", "4200"]
+        match run_ctl(bin, sock, set_args) {
+            .Ok(out) => {
+                if !out.contains("cutoff_hz") || !out.contains("4.2 kHz") {
+                    failed = .Some("ctl set cutoff_hz did not return 4.2 kHz: $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl set cutoff_hz: $e"),
+        }
+    }
+
+    // 3. step kick 0 on
+    if failed is .None {
+        let step_args: [str; 4] = ["step", "kick", "0", "on"]
+        match run_ctl(bin, sock, step_args) {
+            .Ok(out) => {
+                if !out.contains("\"ok\":true") {
+                    failed = .Some("ctl step kick 0 on failed: $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl step kick 0 on: $e"),
+        }
+    }
+
+    // 4. inspect (FFT spectrum + live AI state) & get cutoff_hz
+    if failed is .None {
+        let insp_args: [str; 1] = ["inspect"]
+        match run_ctl(bin, sock, insp_args) {
+            .Ok(out) => {
+                if !out.contains("\"spectrum\":[") || !out.contains("\"stems\":[") {
+                    failed = .Some("ctl inspect missing spectrum/stems telemetry: $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl inspect: $e"),
+        }
+    }
+    if failed is .None {
+        let get_args: [str; 2] = ["get", "cutoff_hz"]
+        match run_ctl(bin, sock, get_args) {
+            .Ok(out) => {
+                if !out.contains("4.2 kHz") {
+                    failed = .Some("ctl get cutoff_hz did not reflect 4.2 kHz update: $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl get cutoff_hz: $e"),
+        }
+    }
+
+    // 5. screenshot (valid non-empty PNG)
+    let png_bytes: u64 = 0
+    if failed is .None {
+        let shot_args: [str; 2] = ["screenshot", png_path.clone()]
+        match run_ctl(bin, sock, shot_args) {
+            .Ok(out) => {
+                if !out.contains("\"saved\":true") {
+                    failed = .Some("ctl screenshot did not report saved:true: $out")
+                } else {
+                    match verify_png_file(png_path) {
+                        .Ok(n) => png_bytes = n,
+                        .Err(e) => failed = .Some(e),
+                    }
+                }
+            }
+            .Err(e) => failed = .Some("ctl screenshot: $e"),
+        }
+    }
+
+    // 6. qa --bars 2 (Silent Critic passed:true)
+    if failed is .None {
+        let qa_args: [str; 3] = ["qa", "--bars", "2"]
+        match run_ctl(bin, sock, qa_args) {
+            .Ok(out) => {
+                if !out.contains("\"passed\":true") {
+                    failed = .Some("ctl qa --bars 2 did not pass silent critic: $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl qa: $e"),
+        }
+    }
+
+    // 7. render <wav> --bars 2 (valid RIFF/WAVE)
+    let wav_bytes: u64 = 0
+    if failed is .None {
+        let ren_args: [str; 4] = ["render", wav_path.clone(), "--bars", "2"]
+        match run_ctl(bin, sock, ren_args) {
+            .Ok(_) => match verify_wav_file(wav_path) {
+                .Ok(n) => wav_bytes = n,
+                .Err(e) => failed = .Some(e),
+            }
+            .Err(e) => failed = .Some("ctl render: $e"),
+        }
+    }
+
+    // 8. export-blood (namespace pulse_export)
+    if failed is .None {
+        let exp_args: [str; 1] = ["export-blood"]
+        match run_ctl(bin, sock, exp_args) {
+            .Ok(out) => {
+                if !out.contains("namespace pulse_export") {
+                    failed = .Some("ctl export-blood missing 'namespace pulse_export': $out")
+                }
+            }
+            .Err(e) => failed = .Some("ctl export-blood: $e"),
+        }
+    }
+
+    // 9. live stdio MCP round-trip against running daemon
+    if failed is .None {
+        if verify_live_mcp(bin, sock) is .Err(e) {
+            failed = .Some(e)
+        }
+    }
+
+    // 10. graceful quit + exit 0 + socket unlink verification
+    if failed is .None {
+        let quit_args: [str; 1] = ["quit"]
+        match run_ctl(bin, sock, quit_args) {
+            .Ok(_) => (),
+            .Err(e) => failed = .Some("ctl quit: $e"),
+        }
+    }
+
+    let exit_ok = if failed is .None {
+        match try daemon.wait_within(QUIT_TIMEOUT_NS) {
+            .Ok(.Some(std.sys.Exit.Code { code: 0u8 })) => {
+                let _ = try daemon.close_exit()
+                true
+            }
+            .Ok(.Some(_)) => {
+                let _ = try daemon.close_exit()
+                failed = .Some("headless daemon exited with non-zero status after ctl quit")
+                false
+            }
+            _ => {
+                daemon.abort()
+                failed = .Some("headless daemon did not exit within 5s after ctl quit")
+                false
+            }
+        }
+    } else {
+        daemon.abort()
+        false
+    }
+
+    if exit_ok && (try std.sys.Fs.stat(sock)) is .Ok(_) {
+        failed = .Some("control socket was not unlinked on daemon shutdown: $sock")
+    }
+
+    remove_best_effort(sock)
+    remove_best_effort(png_path)
+    remove_best_effort(wav_path)
+
+    match failed {
+        .Some(msg) => .Err(msg),
+        .None => {
+            write_stdout("qa-smoke: ok (10/10 live checks passed; png=$png_bytes B, wav=$wav_bytes B, mcp=ok, quit=0)\n")
+            .Ok(())
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let bin = std.sys.Env.arg(0) ?? DEFAULT_BIN
+    match run_smoke(bin) {
+        .Ok(_) => 0,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("qa-smoke: FAIL: $msg")
+            1
+        }
+    }
+}
