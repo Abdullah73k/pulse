@@ -22,6 +22,14 @@ priv struct MotionTraceReport {
     frames: Vec<MotionTraceFrame>
 }
 
+@derive(std.Json)
+priv struct DaemonReadyPayload {
+    ready: bool
+    socket: str
+    demo: bool
+    headless: bool
+}
+
 priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
     let line = "${text}\n"
     let bytes = std.bytes.of_str(line)
@@ -190,7 +198,7 @@ priv fn drain_control_server(
 /// Runs the interactive macOS Liquid Glass desktop app OR `--demo --headless-daemon` with
 /// zero-polling `Shell.fd` control IPC wakeup and a dedicated background CoreAudio pump.
 pub fn run_desktop_or_daemon(config: LaunchConfig) -> u8 needs {
-    ui.WindowHost, AudioService, AppServices, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks
+    ui.WindowHost, AudioService, AppServices, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
 } {
     let headless = config.headless_daemon || AppServices.is_headless()
     let state = AppState.for_launch(config)
@@ -204,15 +212,32 @@ pub fn run_desktop_or_daemon(config: LaunchConfig) -> u8 needs {
         let sock_path = AppServices.resolve_socket_path(config.socket_path)
         match control_server_open(sock_path) {
             .Ok(s) => {
-                state.push_log("Control socket ready at ${control_server_path(s)}")
+                let bound = control_server_path(s)
+                state.push_log("Control socket ready at ${bound}")
+                if headless {
+                    write_stdout_line(std.json.encode(DaemonReadyPayload {
+                        ready: true
+                        socket: bound
+                        demo: config.demo
+                        headless: true
+                    }))
+                }
                 .Some(move s)
             }
-            .Err(_) => {
+            .Err(err) => {
+                if headless {
+                    std.sys.Stdio.eprintln("pulse: failed to bind headless control socket at ${sock_path}: ${err}")
+                    return 1u8
+                }
                 state.push_log("Control socket unavailable (running standalone)")
                 .None
             }
         }
     } else {
+        if headless {
+            std.sys.Stdio.eprintln("pulse: headless daemon requires control socket support")
+            return 1u8
+        }
         .None
     }
     defer {

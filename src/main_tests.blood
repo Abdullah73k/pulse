@@ -26,13 +26,13 @@ test "unknown flags return none" {
 
 test "cli parser handles launch, demo headless render, daemon, motion trace, and errors" {
     let empty: [str; 0] = []
-    match parse_cli_args(empty) {
+    match parse_app_launch_args(empty) {
         .Ok(CliIntent.Launch { cfg }) => assert(!cfg.demo && !cfg.headless_daemon && !cfg.light_theme),
         _ => assert(false),
     }
 
     let render_args: [str; 5] = ["--demo", "--headless-render", "/tmp/out.png", "--theme", "light"]
-    match parse_cli_args(render_args) {
+    match parse_app_launch_args(render_args) {
         .Ok(CliIntent.Launch { cfg }) => {
             assert(cfg.demo && cfg.light_theme)
             assert(cfg.headless_render == .Some("/tmp/out.png"))
@@ -41,7 +41,7 @@ test "cli parser handles launch, demo headless render, daemon, motion trace, and
     }
 
     let daemon_args: [str; 5] = ["--demo", "--headless-daemon", "--socket", "/tmp/p.sock", "--no-onboarding"]
-    match parse_cli_args(daemon_args) {
+    match parse_app_launch_args(daemon_args) {
         .Ok(CliIntent.Launch { cfg }) => {
             assert(cfg.demo && cfg.headless_daemon && cfg.no_onboarding)
             assert(cfg.socket_path == .Some("/tmp/p.sock"))
@@ -50,13 +50,13 @@ test "cli parser handles launch, demo headless render, daemon, motion trace, and
     }
 
     let trace_args: [str; 2] = ["--demo", "--motion-trace"]
-    assert(parse_cli_args(trace_args) is .Ok(CliIntent.MotionTrace { .. }))
+    assert(parse_app_launch_args(trace_args) is .Ok(CliIntent.MotionTrace { .. }))
 
     let bad_theme: [str; 2] = ["--theme", "neon"]
-    assert(parse_cli_args(bad_theme) is .Err(_))
+    assert(parse_app_launch_args(bad_theme) is .Err(_))
 
     let missing_path: [str; 1] = ["--headless-render"]
-    assert(parse_cli_args(missing_path) is .Err(_))
+    assert(parse_app_launch_args(missing_path) is .Err(_))
 }
 
 test "main dispatches version, help, motion trace, and unknown flags" {

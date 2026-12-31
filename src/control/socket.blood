@@ -73,6 +73,12 @@ priv fn control_ensure_parent_dir(path: str) -> Result<(), ControlError> needs {
             if st.kind is std.sys.FileKind.Dir {
                 return .Ok(())
             }
+            if st.kind is std.sys.FileKind.Symlink {
+                match try std.sys.Fs.list(dir) {
+                    .Ok(_) => return .Ok(()),
+                    .Err(_) => (),
+                }
+            }
             return .Err(ControlError.IoFailed { detail: "socket parent path is not a directory: $dir" })
         }
         .Err(_) => ()

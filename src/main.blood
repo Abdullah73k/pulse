@@ -34,7 +34,7 @@ priv fn dispatch_flag(arg: str) -> Option<str> {
     .None
 }
 
-priv fn parse_cli_args(args: [str]) -> Result<CliIntent, str> {
+priv fn parse_app_launch_args(args: [str]) -> Result<CliIntent, str> {
     if args.len() == 0u64 {
         return .Ok(CliIntent.Launch { cfg: LaunchConfig {} })
     }
@@ -107,19 +107,9 @@ priv fn parse_cli_args(args: [str]) -> Result<CliIntent, str> {
     .Ok(CliIntent.Launch { cfg })
 }
 
-priv fn collect_env_args() -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    let i: u64 = 0u64
-    while std.sys.Env.arg(i) is .Some(a) {
-        out.push(a)
-        i = i + 1u64
-    }
-    out
-}
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = collect_env_args()
-    match parse_cli_args(args.view_of()) {
+    match parse_app_launch_args(args.view_of()) {
         .Ok(CliIntent.ShowVersion) => {
             write_stdout("${version_line()}\n")
             0u8

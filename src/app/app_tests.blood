@@ -398,6 +398,27 @@ test "headless daemon serves live Unix control commands and exits cleanly on Qui
                 assert rc == 0u8
                 std.tasks.Task.join_ok(move client)
             }
+
+            // Verify direct /tmp symlink parent works cleanly on macOS and invalid socket parent fails fast with exit 1.
+            let tmp_sock = "/tmp/pulse-symlink-parent-test.sock"
+            let tmp_srv = match control_server_open(tmp_sock) {
+                .Ok(s) => move s
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            control_server_close(move tmp_srv)
+
+            let file_parent = "${td.path()}/not_a_dir"
+            let _ = try std.sys.Fs.write(file_parent, std.bytes.of_str("x"))
+            let fail_rc = run_pulse_app(LaunchConfig {
+                demo: true
+                headless_daemon: true
+                socket_path: .Some("${file_parent}/bad.sock")
+                no_onboarding: true
+            })
+            assert fail_rc == 1u8
         }
     }
 }
