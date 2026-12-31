@@ -1,0 +1,5 @@
+/// Pulse workspace manifest. Pins the Blood toolchain and enumerates workspace packages.
+Workspace {
+    toolchain: "0.0.28"
+    members: ["libs/*", "src"]
+}

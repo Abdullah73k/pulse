@@ -1,0 +1,25 @@
+namespace pulse
+
+test "version line matches package version" {
+    assert(version_line() == "pulse 0.1.0")
+}
+
+test "version flags dispatch cleanly" {
+    assert(dispatch_flag("--version") == .Some("pulse 0.1.0\n"))
+    assert(dispatch_flag("-V") == .Some("pulse 0.1.0\n"))
+}
+
+test "help flags return usage" {
+    match dispatch_flag("--help") {
+        .Some(text) => assert(text.contains("Usage:")),
+        .None => assert(false),
+    }
+    match dispatch_flag("-h") {
+        .Some(text) => assert(text.contains("pulse mcp")),
+        .None => assert(false),
+    }
+}
+
+test "unknown flags return none" {
+    assert(dispatch_flag("--bogus") == .None)
+}

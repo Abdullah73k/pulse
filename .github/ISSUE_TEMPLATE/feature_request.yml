@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a synth engine feature, UI widget improvement, or CLI/MCP capability.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What musical, visual, or agent-workflow capability is missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: How should this work in the GUI, CLI, or MCP tool surface?
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification plan
+      description: How can this be verified deterministically (unit tests, headless Metal PNG, audio critic metrics)?
+    validations:
+      required: false

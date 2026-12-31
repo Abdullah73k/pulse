@@ -1,0 +1,14 @@
+# Blood compiler stores, caches, and pinned local toolchains
+.blood/
+.toolchain/
+
+# Build outputs and staging artifacts
+.build/
+target/
+*.stage
+
+# OS and editor noise
+.DS_Store
+*.swp
+*.swo
+*~
