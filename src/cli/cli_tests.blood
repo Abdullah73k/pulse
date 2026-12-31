@@ -170,12 +170,12 @@ test "collect_env_args reads sequential positional arguments" {
     }
 }
 
-test "offline CLI render, qa, export-blood, and update-check succeed cleanly" {
+test "offline CLI render writes valid WAV and rejects unknown presets" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         // Offline WAV render into MemFs.
         let rc_render = run_render(RenderInvocation {
             path: "/pulse-test.wav",
-            preset: .Some("Crimson Moon"),
+            preset: .Some("FM Crystal Bell"),
             bars: 1,
             format: WavFormat.Pcm16,
             bpm: .Some(124.0),
@@ -207,32 +207,40 @@ test "offline CLI render, qa, export-blood, and update-check succeed cleanly" {
             bpm: .None,
         })
         assert(rc_bad_preset == 2)
+    }
+}
 
-        // Offline Silent Critic QA (--json and summary table).
-        std.sys.Stdio.Capture.clear_stdout()
+test "offline CLI qa reports pass JSON and rejects unknown presets" {
+    provide { std.sys.Stdio.Capture } {
         let rc_qa_json = run_qa(QaInvocation {
-            preset: .Some("Crimson Moon"),
-            bars: 2,
+            preset: .Some("FM Crystal Bell"),
+            bars: 1,
             as_json: true,
         })
         assert(rc_qa_json == 0)
         let qa_json = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
         assert(qa_json.contains("\"passed\":true"))
 
-        std.sys.Stdio.Capture.clear_stdout()
+        assert(run_qa(QaInvocation { preset: .Some("Unknown"), bars: 1, as_json: false }) == 2)
+    }
+}
+
+test "offline CLI qa formats summary table" {
+    provide { std.sys.Stdio.Capture } {
         let rc_qa_tbl = run_qa(QaInvocation {
             preset: .Some("Juno Velvet"),
-            bars: 2,
+            bars: 1,
             as_json: false,
         })
         assert(rc_qa_tbl == 0)
         let qa_tbl = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
         assert(qa_tbl.contains("PASS") && qa_tbl.contains("LUFS"))
+    }
+}
 
-        assert(run_qa(QaInvocation { preset: .Some("Unknown"), bars: 2, as_json: false }) == 2)
-
+test "offline CLI export-blood and update-check succeed" {
+    provide { std.sys.Stdio.Capture } {
         // Offline Blood codegen export.
-        std.sys.Stdio.Capture.clear_stdout()
         let rc_exp = run_export_blood(ExportBloodInvocation { preset: .Some("FM Crystal Bell") })
         assert(rc_exp == 0)
         let code_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""

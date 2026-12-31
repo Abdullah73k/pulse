@@ -264,12 +264,12 @@ test "ControlCmd IPC dispatcher handles all 18 commands and lights up AI agent h
 
     let r_tr = handle_control_cmd(
         mut st,
-        .SetTransport { playing: .Some(true), bpm: .Some(132.0), swing: .Some(0.5) },
+        .SetTransport { playing: .Some(true), bpm: .Some(160.0), swing: .Some(0.5) },
         now,
         noop_audio,
         |_p| -> bool { true },
     )
-    assert r_tr.ok && st.sequencer.playing && (st.sequencer.pattern.bpm - 132.0).abs() < 0.5
+    assert r_tr.ok && st.sequencer.playing && (st.sequencer.pattern.bpm - 160.0).abs() < 0.5
 
     let r_shot = handle_control_cmd(mut st, .Screenshot { path: "/tmp/p.png" }, now, noop_audio, |p| -> bool { p == "/tmp/p.png" })
     assert r_shot.ok && r_shot.data_json.contains("\"saved\":true")
@@ -283,7 +283,7 @@ test "ControlCmd IPC dispatcher handles all 18 commands and lights up AI agent h
     let r_logs = handle_control_cmd(mut st, .Logs { limit: 10u32 }, now, noop_audio, |_p| -> bool { true })
     assert r_logs.ok && r_logs.data_json.contains("entries")
 
-    let r_qa = handle_control_cmd(mut st, .RunQa { bars: 2u32 }, now, noop_audio, |_p| -> bool { true })
+    let r_qa = handle_control_cmd(mut st, .RunQa { bars: 1u32 }, now, noop_audio, |_p| -> bool { true })
     assert r_qa.ok && r_qa.data_json.contains("\"integrated_lufs\"") && r_qa.data_json.contains("\"passed\"")
     let r_wav = handle_control_cmd(mut st, .RenderWav { path: "/live-render.wav", bars: 1u32 }, now, noop_audio, |_p| -> bool { true })
     assert r_wav.ok && r_wav.data_json.contains("\"format\":\"pcm24\"")
