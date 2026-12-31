@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="obsidian" x1="0.14" y1="0.06" x2="0.88" y2="0.96">
+      <stop offset="0%" stop-color="#19131F"/>
+      <stop offset="48%" stop-color="#0C0911"/>
+      <stop offset="100%" stop-color="#050408"/>
+    </linearGradient>
+    <radialGradient id="subsurface" cx="0.50" cy="0.56" r="0.46">
+      <stop offset="0%" stop-color="#D91E36" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#7A0B22" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#050408" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass-sheen" x1="0.20" y1="0.05" x2="0.65" y2="0.55">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#FFD4DC" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim-grad" x1="0.12" y1="0.08" x2="0.88" y2="0.92">
+      <stop offset="0%" stop-color="#FFF0F3" stop-opacity="0.65"/>
+      <stop offset="38%" stop-color="#E53955" stop-opacity="0.28"/>
+      <stop offset="72%" stop-color="#4A1120" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FF4766" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="drop-fill" x1="0.30" y1="0.15" x2="0.72" y2="0.92">
+      <stop offset="0%" stop-color="#FF4564"/>
+      <stop offset="42%" stop-color="#D61A38"/>
+      <stop offset="100%" stop-color="#5E0718"/>
+    </linearGradient>
+    <linearGradient id="drop-spec" x1="0.20" y1="0.12" x2="0.62" y2="0.58">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#FFD0DA" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="pulse-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="squircle-clip">
+      <rect x="100" y="100" width="824" height="824" rx="188" ry="188"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle-clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#obsidian)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#subsurface)"/>
+    <ellipse cx="470" cy="195" rx="440" ry="230" fill="url(#glass-sheen)"/>
+  </g>
+
+  <rect x="104" y="104" width="816" height="816" rx="184" ry="184"
+        fill="none" stroke="url(#rim-grad)" stroke-width="8"/>
+
+  <!-- Sculpted Liquid Glass crimson drop -->
+  <path d="M 512 224
+           C 512 224, 696 462, 696 592
+           C 696 704, 613 788, 512 788
+           C 411 788, 328 704, 328 592
+           C 328 462, 512 224, 512 224 Z"
+        fill="url(#drop-fill)" stroke="#FF8FA3" stroke-opacity="0.45" stroke-width="5"/>
+
+  <!-- Inner glass caustic highlight on drop -->
+  <path d="M 505 266
+           C 452 356, 372 478, 372 586
+           C 372 640, 396 686, 434 716
+           C 402 666, 404 590, 446 492
+           C 472 432, 496 346, 505 266 Z"
+        fill="url(#drop-spec)"/>
+
+  <!-- Incandescent synth pulse waveform -->
+  <path d="M 190 568
+           L 340 568
+           L 382 522
+           L 426 632
+           L 484 410
+           L 542 664
+           L 596 492
+           L 636 588
+           L 678 568
+           L 834 568"
+        fill="none" stroke="#FF3B5C" stroke-width="26" stroke-linecap="round"
+        stroke-linejoin="round" opacity="0.65" filter="url(#pulse-glow)"/>
+  <path d="M 190 568
+           L 340 568
+           L 382 522
+           L 426 632
+           L 484 410
+           L 542 664
+           L 596 492
+           L 636 588
+           L 678 568
+           L 834 568"
+        fill="none" stroke="#FFF4F6" stroke-width="14" stroke-linecap="round"
+        stroke-linejoin="round"/>
+</svg>
