@@ -173,14 +173,14 @@ pub fn SynthEngine.new(seed: u64 = 0x5075_6C73u64) -> SynthEngine {
 }
 
 /// Constructs a `SynthEngine` initialized to the named preset (falls back to default if unknown).
-pub fn SynthEngine.with_preset(name: str, seed: u64 = 0x5075_6C73u64) -> SynthEngine {
+priv fn synth_engine_with_preset(name: str, seed: u64 = 0x5075_6C73u64) -> SynthEngine {
     let eng = SynthEngine.new(seed)
     let _ = eng.load_preset(name)
     eng
 }
 
 /// Clones the current `SynthParams`.
-pub fn SynthEngine.params(e: SynthEngine) -> SynthParams {
+priv fn synth_engine_params(e: SynthEngine) -> SynthParams {
     e.params.clone()
 }
 
@@ -221,7 +221,7 @@ pub fn SynthEngine.set_param(mut e: SynthEngine, id: ParamId, val: f32) {
 }
 
 /// Sets one typed parameter from normalized `[0.0, 1.0]` knob travel.
-pub fn SynthEngine.set_param_normalized(mut e: SynthEngine, id: ParamId, norm: f32) {
+priv fn synth_engine_set_param_normalized(mut e: SynthEngine, id: ParamId, norm: f32) {
     e.params.set_normalized(id, norm)
     sync_dsp_from_params(mut e)
 }
@@ -354,7 +354,7 @@ pub fn SynthEngine.note_off(mut e: SynthEngine, midi: f32) {
 }
 
 /// Triggers one studio drum pad (`Kick`, `Rim`, `Clap`, or `Hat`) directly.
-pub fn SynthEngine.trigger_drum(mut e: SynthEngine, lane: DrumLane, vel: f32, open_hat: bool = false) {
+priv fn synth_engine_trigger_drum(mut e: SynthEngine, lane: DrumLane, vel: f32, open_hat: bool = false) {
     let empty_clips: [audio.Buffer; 0] = []
     let empty_onsets: [u64; 0] = []
     let seed = next_voice_seed(mut e)
@@ -383,7 +383,7 @@ pub fn SynthEngine.all_notes_off(mut e: SynthEngine) {
 }
 
 /// Immediately silences all voices, FX tails, meters, and playhead counters.
-pub fn SynthEngine.reset(mut e: SynthEngine) {
+priv fn synth_engine_reset(mut e: SynthEngine) {
     e.analog.reset()
     for i in 0..FM_POOL_SIZE { e.fm_voices[i] = audio.FmVoice.new(); e.fm_notes[i] = 0.0 }
     e.reese = audio.ReeseBass.new()
@@ -705,7 +705,7 @@ pub fn SynthEngine.copy_scope_into(e: SynthEngine, mut out: [f32]) -> u64 {
 }
 
 /// Captures an owned 256-sample oscilloscope + meter snapshot for UI or JSON inspection.
-pub fn SynthEngine.scope_snapshot(e: SynthEngine) -> ScopeSnapshot {
+priv fn synth_engine_scope_snapshot(e: SynthEngine) -> ScopeSnapshot {
     let samples: Vec<f32> = Vec.filled(SCOPE_LEN, 0.0)
     let s = samples.view_of_mut()
     let _ = e.scope_ring.snapshot_tail(SCOPE_LEN, mut s)

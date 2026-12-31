@@ -208,7 +208,7 @@ pub fn AudioQaReport.to_json(rep: AudioQaReport) -> str {
 }
 
 /// Parses an `AudioQaReport` from JSON.
-pub fn AudioQaReport.from_json(raw: str) -> Option<AudioQaReport> {
+priv fn audio_qa_report_from_json(raw: str) -> Option<AudioQaReport> {
     (try std.json.decode<AudioQaReport>(raw)).ok()
 }
 

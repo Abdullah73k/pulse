@@ -48,7 +48,7 @@ pub fn font_label() -> ui.Font {
 }
 
 /// Quiet secondary caption font.
-pub fn font_caption() -> ui.Font {
+priv fn font_caption() -> ui.Font {
     ui.Font.sized(10.5, ui.FACE_REGULAR)
 }
 
@@ -78,11 +78,11 @@ pub fn motion_drawer() -> motion.Token {
 }
 
 /// Snappy tactile spring for sequencer pads and segmented controls.
-pub fn motion_pad() -> motion.Token {
+priv fn motion_pad() -> motion.Token {
     motion.SNAP
 }
 
 /// Gentle entrance/exit spring for onboarding and floating sheets.
-pub fn motion_sheet() -> motion.Token {
+priv fn motion_sheet() -> motion.Token {
     motion.SWIFT
 }

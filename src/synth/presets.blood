@@ -374,7 +374,7 @@ pub fn preset_names() -> Vec<str> {
     out
 }
 
-pub fn pattern_count() -> u64 { PATTERN_COUNT }
+priv fn pattern_count() -> u64 { PATTERN_COUNT }
 
 /// Returns one of 4 curated 16-step studio groovebox patterns.
 pub fn pattern_at(idx: u64) -> SequencerPattern {
@@ -431,7 +431,7 @@ pub fn pattern_at(idx: u64) -> SequencerPattern {
 }
 
 /// Looks up a curated 16-step pattern by name (case- and separator-insensitive).
-pub fn pattern_by_name(raw: str) -> Option<SequencerPattern> {
+priv fn pattern_by_name(raw: str) -> Option<SequencerPattern> {
     let want = normalize_key(raw)
     for i in 0..PATTERN_COUNT {
         let pat = pattern_at(i)

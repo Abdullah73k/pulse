@@ -41,7 +41,7 @@ pub fn EngineKind.label(k: EngineKind) -> str {
 }
 
 /// Parses an engine name case-insensitively (accepting common shorthands).
-pub fn EngineKind.from_name(raw: str) -> Option<EngineKind> {
+priv fn engine_kind_from_name(raw: str) -> Option<EngineKind> {
     let key = normalize_key(raw)
     if key == "analog" || key == "va" || key == "poly" { return .Some(.Analog) }
     if key == "fm" || key == "operator" { return .Some(.Fm) }
@@ -52,7 +52,7 @@ pub fn EngineKind.from_name(raw: str) -> Option<EngineKind> {
     .None
 }
 
-pub fn EngineKind.index(k: EngineKind) -> u64 {
+priv fn engine_kind_index(k: EngineKind) -> u64 {
     match k {
         .Analog => 0
         .Fm => 1
@@ -63,7 +63,7 @@ pub fn EngineKind.index(k: EngineKind) -> u64 {
     }
 }
 
-pub fn EngineKind.from_index(idx: u64) -> EngineKind {
+priv fn engine_kind_from_index(idx: u64) -> EngineKind {
     match idx % ENGINE_COUNT {
         0 => .Analog
         1 => .Fm
@@ -194,7 +194,7 @@ pub struct SynthParams {
     pub master_gain: f32 = 0.82
 }
 
-pub fn SynthParams.default() -> SynthParams {
+priv fn synth_params_default() -> SynthParams {
     SynthParams {}
 }
 
@@ -385,12 +385,12 @@ pub fn SynthParams.set_normalized(mut p: SynthParams, id: ParamId, norm: f32) {
     p.set_value(id, param_from_normalized(id, norm))
 }
 
-pub fn SynthParams.value_by_key(p: SynthParams, key: str) -> Option<f32> {
+priv fn synth_params_value_by_key(p: SynthParams, key: str) -> Option<f32> {
     let id = param_from_key(key) ?? return .None
     .Some(p.value(id))
 }
 
-pub fn SynthParams.set_by_key(mut p: SynthParams, key: str, val: f32) -> bool {
+priv fn synth_params_set_by_key(mut p: SynthParams, key: str, val: f32) -> bool {
     let id = param_from_key(key) ?? return false
     p.set_value(id, val)
     true
@@ -451,11 +451,11 @@ pub fn SynthParams.format_value(p: SynthParams, id: ParamId) -> str {
     }
 }
 
-pub fn SynthParams.to_json(p: SynthParams) -> str {
+priv fn synth_params_to_json(p: SynthParams) -> str {
     std.json.encode<SynthParams>(p)
 }
 
-pub fn SynthParams.from_json(raw: str) -> Option<SynthParams> {
+priv fn synth_params_from_json(raw: str) -> Option<SynthParams> {
     let parsed = (try std.json.decode<SynthParams>(raw)).ok() ?? return .None
     .Some(parsed.sanitized())
 }

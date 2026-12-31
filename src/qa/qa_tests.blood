@@ -26,15 +26,15 @@ priv fn max_sample_diff(a: audio.Buffer, b: audio.Buffer) -> f32 {
 @budget(max_heap_allocs: 0)
 priv fn drive_smoother_zero_alloc(mut sm: SpectrumSmoother, hot: [f32; 32], quiet: [f32; 32]) -> (f32, f32, f32) {
     for _ in 0..10 {
-        sm.update(hot, 1.0 / 60.0)
+        spectrum_smoother_update(mut sm, hot, 1.0 / 60.0)
     }
     let after_attack = sm.bands[13]
     for _ in 0..8 {
-        sm.update(quiet, 1.0 / 60.0)
+        spectrum_smoother_update(mut sm, quiet, 1.0 / 60.0)
     }
     let held_peak = sm.peaks[13]
     for _ in 0..45 {
-        sm.update(quiet, 1.0 / 60.0)
+        spectrum_smoother_update(mut sm, quiet, 1.0 / 60.0)
     }
     let decayed_peak = sm.peaks[13]
     (after_attack, held_peak, decayed_peak)
@@ -123,7 +123,7 @@ priv fn assert_preset_passes_critic(preset_name: str) {
 
     // Verify JSON serialization round-trip and human-readable summary table.
     let json = rep.to_json()
-    let restored = AudioQaReport.from_json(json) ?? { assert(false); return }
+    let restored = audio_qa_report_from_json(json) ?? { assert(false); return }
     assert(restored.passed == rep.passed)
     assert(restored.preset_name == rep.preset_name)
     assert(restored.frames == rep.frames)
@@ -141,7 +141,7 @@ priv fn assert_preset_passes_critic(preset_name: str) {
 test "qa.critic: analog curated presets pass silent-critic QA with JSON and summary table" {
     assert_preset_passes_critic("Crimson Moon")
     assert_preset_passes_critic("Juno Velvet")
-    assert(AudioQaReport.from_json("{invalid") is .None)
+    assert(audio_qa_report_from_json("{invalid") is .None)
 }
 
 test "qa.critic: FM and Reese curated presets pass silent-critic QA" {
@@ -176,7 +176,7 @@ test "qa.critic: catches clipping, DC offset, silent/corrupt buffers with action
     assert(!rep_c.passed)
     assert(std.f32.is_finite(rep_c.integrated_lufs))
     assert(std.f32.is_finite(rep_c.sub_spread_db))
-    assert(AudioQaReport.from_json(rep_c.to_json()) is .Some(_))
+    assert(audio_qa_report_from_json(rep_c.to_json()) is .Some(_))
 }
 
 test "qa.meters: 32-band log FFT peaks cleanly on 440 Hz sine and smooths with zero allocs" {
@@ -237,18 +237,18 @@ test "qa.meters: 32-band log FFT peaks cleanly on 440 Hz sine and smooths with z
     let snap = spectrum_snapshot_from_buffer(rendered)
     assert(snap.bands.len() == SPECTRUM_BANDS && snap.peaks.len() == SPECTRUM_BANDS)
     assert(snap.centroid_hz > 50.0 && snap.peak_hz > 20.0)
-    assert(snap.to_json().contains("centroid_hz"))
+    assert(spectrum_snapshot_to_json(snap).contains("centroid_hz"))
 
     // Stateful smoother runs under @budget(max_heap_allocs: 0), holds peaks, and decays cleanly.
-    let sm = SpectrumSmoother.new()
+    let sm = spectrum_smoother_new()
     let quiet: [f32; 32] = [0.0; 32]
     let (attack, held, decayed) = drive_smoother_zero_alloc(mut sm, bands, quiet)
     assert(attack > 0.65)
     assert(held >= attack - 0.01)
     assert(decayed < held - 0.05)
 
-    let sm_snap = sm.to_snapshot(centroid, peak_hz)
+    let sm_snap = spectrum_smoother_to_snapshot(sm, centroid, peak_hz)
     assert(sm_snap.bands.len() == SPECTRUM_BANDS && sm_snap.peaks.len() == SPECTRUM_BANDS)
-    sm.reset()
+    spectrum_smoother_reset(mut sm)
     assert(sm.bands[13] == 0.0 && sm.peaks[13] == 0.0)
 }

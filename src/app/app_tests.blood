@@ -215,6 +215,7 @@ test "UI reducer covers all 3 knob banks, 6 engines, 10 presets, sequencer, pian
 }
 
 test "ControlCmd IPC dispatcher handles all 18 commands and lights up AI agent halo" {
+    provide { std.sys.MemFs } {
     let st = AppState.for_launch(LaunchConfig { demo: false, no_onboarding: true })
     let now: u64 = 5_000_000_000u64
 
@@ -274,7 +275,7 @@ test "ControlCmd IPC dispatcher handles all 18 commands and lights up AI agent h
     assert r_shot.ok && r_shot.data_json.contains("\"saved\":true")
 
     let r_insp = handle_control_cmd(mut st, .Inspect, now, noop_audio, |_p| -> bool { true })
-    assert r_insp.ok && r_insp.data_json.contains("\"agent_active\":true")
+    assert r_insp.ok && r_insp.data_json.contains("\"agent_active\":true") && r_insp.data_json.contains("\"spectrum\"")
 
     let r_code = handle_control_cmd(mut st, .ExportBlood, now, noop_audio, |_p| -> bool { true })
     assert r_code.ok && r_code.data_json.contains("audio.")
@@ -283,15 +284,18 @@ test "ControlCmd IPC dispatcher handles all 18 commands and lights up AI agent h
     assert r_logs.ok && r_logs.data_json.contains("entries")
 
     let r_qa = handle_control_cmd(mut st, .RunQa { bars: 2u32 }, now, noop_audio, |_p| -> bool { true })
-    assert !r_qa.ok
-    let r_wav = handle_control_cmd(mut st, .RenderWav { path: "/tmp/x.wav", bars: 2u32 }, now, noop_audio, |_p| -> bool { true })
-    assert !r_wav.ok
+    assert r_qa.ok && r_qa.data_json.contains("\"integrated_lufs\"") && r_qa.data_json.contains("\"passed\"")
+    let r_wav = handle_control_cmd(mut st, .RenderWav { path: "/live-render.wav", bars: 1u32 }, now, noop_audio, |_p| -> bool { true })
+    assert r_wav.ok && r_wav.data_json.contains("\"format\":\"pcm24\"")
+    let wav_bytes = (try std.sys.Fs.read("/live-render.wav")).ok() ?? []
+    assert wav_bytes.len() > 44u64
 
     let r_bad_p = handle_control_cmd(mut st, .GetParam { name: "nope" }, now, noop_audio, |_p| -> bool { true })
     assert !r_bad_p.ok
 
     let r_quit = handle_control_cmd(mut st, .Quit, now, noop_audio, |_p| -> bool { true })
     assert r_quit.ok && st.quit_requested
+    }
 }
 
 test "wired studio passes strict layout lint in Dark and Light modes and zero warm-frame heap allocs" {

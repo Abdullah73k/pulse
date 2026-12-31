@@ -44,13 +44,15 @@ pub fn run_motion_trace(config: LaunchConfig) -> u8 needs { std.sys.Stdio } {
     let text = ui.OutlineText { advance: 7.0 }
     let frames: Vec<MotionTraceFrame> = []
 
-    let _ = handle_control_cmd(
-        mut state,
-        ControlCmd.SetParam { name: "cutoff", value: 4200.0, source: "mcp" },
-        1_000_000_000u64,
-        |move _cmd: SynthCmd| -> () { () },
-        |_p| -> bool { false },
-    )
+    provide { std.sys.MemFs } {
+        let _ = handle_control_cmd(
+            mut state,
+            ControlCmd.SetParam { name: "cutoff", value: 4200.0, source: "mcp" },
+            1_000_000_000u64,
+            |move _cmd: SynthCmd| -> () { () },
+            |_p| -> bool { false },
+        )
+    }
     for fi in 0u64..12u64 {
         let now_ns = 1_000_000_000u64 + fi * 16_666_667u64
         if fi == 6u64 {
@@ -170,7 +172,7 @@ priv fn drain_control_server(
     bridge: AudioBridge,
     srv_opt: Option<ControlServer>,
     now_ns: u64,
-) -> bool needs { ui.WindowHost, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match srv_opt {
         .None => false
         .Some(srv) => {

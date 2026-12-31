@@ -12,6 +12,7 @@ if [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 ensure_std_store
+export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-60000}"
 run_test() {
   if [ -n "${BLOOD_DB:-}" ]; then
     exec "$BLOOD" --db "$BLOOD_DB" --format=tty test "$@"

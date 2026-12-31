@@ -76,7 +76,7 @@ pub fn code_line(
 }
 
 /// Returns a curated sample live Blood synth patch for previews and visual showcase tests.
-pub fn sample_blood_score() -> [CodeLine; 7] {
+priv fn sample_blood_score() -> [CodeLine; 7] {
     [
         code_line(
             "01",

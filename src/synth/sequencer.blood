@@ -27,7 +27,7 @@ pub fn DrumLane.name(lane: DrumLane) -> str {
     }
 }
 
-pub fn DrumLane.label(lane: DrumLane) -> str {
+priv fn drum_lane_label(lane: DrumLane) -> str {
     match lane {
         .Kick => "KICK"
         .Rim => "RIM"
@@ -36,7 +36,7 @@ pub fn DrumLane.label(lane: DrumLane) -> str {
     }
 }
 
-pub fn DrumLane.index(lane: DrumLane) -> u64 {
+priv fn drum_lane_index(lane: DrumLane) -> u64 {
     match lane {
         .Kick => 0
         .Rim => 1
@@ -102,7 +102,7 @@ pub fn ScaleChoice.name(s: ScaleChoice) -> str {
     }
 }
 
-pub fn ScaleChoice.from_name(raw: str) -> Option<ScaleChoice> {
+priv fn scale_choice_from_name(raw: str) -> Option<ScaleChoice> {
     let k = normalize_key(raw)
     if k == "minor" || k == "aeolian" { return .Some(.Minor) }
     if k == "major" || k == "ionian" { return .Some(.Major) }
@@ -331,11 +331,11 @@ pub fn SequencerPattern.bar_frames(pat: SequencerPattern) -> u64 {
     pair_frames * 8
 }
 
-pub fn SequencerPattern.to_json(pat: SequencerPattern) -> str {
+priv fn sequencer_pattern_to_json(pat: SequencerPattern) -> str {
     std.json.encode<SequencerPattern>(pat)
 }
 
-pub fn SequencerPattern.from_json(raw: str) -> Option<SequencerPattern> {
+priv fn sequencer_pattern_from_json(raw: str) -> Option<SequencerPattern> {
     let parsed = (try std.json.decode<SequencerPattern>(raw)).ok() ?? return .None
     .Some(parsed.sanitized())
 }
@@ -409,12 +409,12 @@ pub fn SequencerState.set_swing(mut s: SequencerState, swing_pct: f32) {
     s.step_len_frames = s.pattern.step_duration_frames(s.current_step)
 }
 
-pub fn SequencerState.set_key(mut s: SequencerState, root_pc: u8, scale: ScaleChoice) {
+priv fn sequencer_set_key(mut s: SequencerState, root_pc: u8, scale: ScaleChoice) {
     s.pattern.root_pc = root_pc % 12u8
     s.pattern.scale = scale
 }
 
-pub fn SequencerState.toggle_drum(mut s: SequencerState, lane: DrumLane, step: u64) {
+priv fn sequencer_toggle_drum(mut s: SequencerState, lane: DrumLane, step: u64) {
     let idx = step % SEQ_STEPS
     match lane {
         .Kick => s.pattern.kick[idx].active = !s.pattern.kick[idx].active
@@ -439,7 +439,7 @@ pub fn SequencerState.set_drum_step(mut s: SequencerState, lane: DrumLane, step:
     }
 }
 
-pub fn SequencerState.toggle_synth(mut s: SequencerState, step: u64) {
+priv fn sequencer_toggle_synth(mut s: SequencerState, step: u64) {
     let idx = step % SEQ_STEPS
     s.pattern.synth[idx].active = !s.pattern.synth[idx].active
 }

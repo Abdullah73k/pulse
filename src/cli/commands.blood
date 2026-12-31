@@ -114,7 +114,7 @@ priv fn run_render(spec: RenderInvocation) -> u8 needs { std.sys.Fs, std.sys.Std
     match written {
         .Some(byte_len) => {
             cli_write_stdout(
-                "rendered $byte_len bytes (${spec.format.name()}, ${spec.bars} bars, ${pat.bpm} BPM) -> ${spec.path}\n"
+                "rendered $byte_len bytes (${spec.format.name()} ${spec.format.bits_per_sample()}-bit, ${spec.bars} bars, ${pat.bpm} BPM) -> ${spec.path}\n"
             )
             0
         }

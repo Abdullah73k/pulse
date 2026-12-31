@@ -1,125 +1,53 @@
-/// Entry point for the single-binary Pulse application, CLI, and MCP server.
+/// Single-binary entry point for Pulse: desktop Liquid Glass GUI, headless daemon/render,
+/// CLI (`ctl`, `render`, `qa`, `export-blood`, `update-check`), and official `pkg/mcp` stdio server.
 namespace pulse
 
-priv const APP_NAME: str = "pulse"
-priv const APP_VERSION: str = "0.1.0"
-
-priv enum CliIntent {
-    ShowVersion
-    ShowHelp
-    MotionTrace { cfg: LaunchConfig }
-    Launch { cfg: LaunchConfig }
-}
-
-priv fn version_line() -> str {
-    "$APP_NAME $APP_VERSION"
-}
-
-priv fn usage_text() -> str {
-    "pulse $APP_VERSION — Liquid Glass desktop synthesizer\n\nUsage:\n  pulse [--demo] [--no-onboarding] [--theme dark|light] [--socket PATH]\n  pulse --demo --headless-render <out.png> [--theme dark|light]\n  pulse --demo --headless-daemon [--socket PATH]\n  pulse --demo --motion-trace\n  pulse ctl <command> [args...]\n  pulse mcp\n  pulse render [options]\n  pulse qa [options]\n  pulse --version | --help\n"
-}
-
-priv fn write_stdout(text: str) needs { std.sys.Stdio } {
-    let bytes = std.bytes.of_str(text)
-    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
-}
-
-priv fn dispatch_flag(arg: str) -> Option<str> {
-    if arg == "--version" || arg == "-V" {
-        return .Some("${version_line()}\n")
+priv fn launch_config_from_gui(launch: GuiLaunch) -> LaunchConfig {
+    LaunchConfig {
+        demo: launch.demo
+        no_onboarding: launch.no_onboarding
+        headless_daemon: launch.headless_daemon
+        headless_render: launch.headless_render.clone()
+        motion_trace: launch.motion_trace
+        socket_path: launch.socket.clone()
+        light_theme: launch.light_theme
     }
-    if arg == "--help" || arg == "-h" {
-        return .Some(usage_text())
-    }
-    .None
-}
-
-priv fn parse_app_launch_args(args: [str]) -> Result<CliIntent, str> {
-    if args.len() == 0u64 {
-        return .Ok(CliIntent.Launch { cfg: LaunchConfig {} })
-    }
-    let cfg = LaunchConfig {}
-    let i: u64 = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--version" || a == "-V" {
-            return .Ok(CliIntent.ShowVersion)
-        }
-        if a == "--help" || a == "-h" {
-            return .Ok(CliIntent.ShowHelp)
-        }
-        if a == "--demo" {
-            cfg.demo = true
-            i = i + 1u64
-            continue
-        }
-        if a == "--no-onboarding" {
-            cfg.no_onboarding = true
-            i = i + 1u64
-            continue
-        }
-        if a == "--headless-daemon" {
-            cfg.headless_daemon = true
-            i = i + 1u64
-            continue
-        }
-        if a == "--motion-trace" {
-            cfg.motion_trace = true
-            i = i + 1u64
-            continue
-        }
-        if a == "--headless-render" {
-            if i + 1u64 >= args.len() {
-                return .Err("missing PNG path after '--headless-render'")
-            }
-            cfg.headless_render = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-            continue
-        }
-        if a == "--socket" {
-            if i + 1u64 >= args.len() {
-                return .Err("missing path after '--socket'")
-            }
-            cfg.socket_path = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-            continue
-        }
-        if a == "--theme" {
-            if i + 1u64 >= args.len() {
-                return .Err("missing 'dark' or 'light' after '--theme'")
-            }
-            let tv = args[i + 1u64]
-            if tv == "light" {
-                cfg.light_theme = true
-            } else if tv == "dark" {
-                cfg.light_theme = false
-            } else {
-                return .Err("invalid theme '$tv' (expected 'dark' or 'light')")
-            }
-            i = i + 2u64
-            continue
-        }
-        return .Err("unknown argument '$a' (try --help)")
-    }
-    if cfg.motion_trace {
-        return .Ok(CliIntent.MotionTrace { cfg })
-    }
-    .Ok(CliIntent.Launch { cfg })
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = collect_env_args()
-    match parse_app_launch_args(args.view_of()) {
-        .Ok(CliIntent.ShowVersion) => {
-            write_stdout("${version_line()}\n")
+    match parse_cli_args(args.view_of()) {
+        .Ok(CliCommand.Version) => {
+            cli_write_stdout("${cli_version_text()}\n")
             0u8
         }
-        .Ok(CliIntent.ShowHelp) => {
-            write_stdout(usage_text())
+        .Ok(CliCommand.Help) => {
+            cli_write_stdout(cli_usage_text())
             0u8
         }
-        .Ok(CliIntent.MotionTrace { cfg }) => run_motion_trace(cfg)
-        .Ok(CliIntent.Launch { cfg }) => {
+        .Ok(CliCommand.Qa { spec }) => run_qa(spec)
+        .Ok(CliCommand.ExportBlood { spec }) => run_export_blood(spec)
+        .Ok(CliCommand.UpdateCheck { spec }) => run_update_check(spec)
+        .Ok(CliCommand.Render { spec }) => {
+            provide { std.sys.SystemFs } {
+                run_render(spec)
+            }
+        }
+        .Ok(CliCommand.Ctl { spec }) => {
+            provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+                run_ctl(spec)
+            }
+        }
+        .Ok(CliCommand.Mcp { spec }) => {
+            provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+                run_mcp_stdio(spec)
+            }
+        }
+        .Ok(CliCommand.Gui { launch }) => {
+            let cfg = launch_config_from_gui(launch)
+            if cfg.motion_trace {
+                return run_motion_trace(cfg)
+            }
             provide { std.sys.Host } {
                 provide { std.sys.Unix.Live, ui.WindowHost, std.tasks.PoolTasks } {
                     if cfg.headless_daemon {
@@ -140,8 +68,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                 }
             }
         }
-        .Err(detail) => {
-            std.sys.Stdio.eprintln("pulse: $detail")
+        .Err(CliParseFailure { message }) => {
+            std.sys.Stdio.eprintln("pulse: $message")
             2u8
         }
     }

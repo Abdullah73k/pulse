@@ -13,6 +13,7 @@ pub struct GuiLaunch {
     pub socket: Option<str> = .None
     pub motion_trace: bool = false
     pub no_onboarding: bool = false
+    pub light_theme: bool = false
     pub frames: u32 = 3
 }
 
@@ -87,7 +88,7 @@ priv fn cli_version_text() -> str {
 }
 
 priv fn cli_usage_text() -> str {
-    "pulse $CLI_VERSION_STR — Liquid Glass desktop synthesizer\n\nUsage:\n  pulse [--demo] [--headless-render <png>] [--headless-daemon] [--socket <path>] [--motion-trace] [--no-onboarding]\n  pulse ctl [--socket <path>] <status|inspect|screenshot|params|get|set|presets|preset|note-on|note-off|panic|step|transport|qa|render|export-blood|logs|quit> [args...]\n  pulse render <out.wav> [--preset <name>] [--bars N] [--format pcm16|pcm24|f32] [--bpm N]\n  pulse qa [--preset <name>] [--bars N] [--json]\n  pulse export-blood [--preset <name>]\n  pulse mcp [--socket <path>]\n  pulse update-check [--json] [--allow-prerelease]\n  pulse --version | --help\n"
+    "pulse $CLI_VERSION_STR — Liquid Glass desktop synthesizer\n\nUsage:\n  pulse [--demo] [--no-onboarding] [--theme dark|light] [--socket <path>]\n  pulse --demo --headless-render <out.png> [--theme dark|light]\n  pulse --demo --headless-daemon [--socket <path>]\n  pulse --demo --motion-trace\n  pulse ctl [--socket <path>] <status|inspect|screenshot|params|get|set|presets|preset|note-on|note-off|panic|step|transport|qa|render|export-blood|logs|quit> [args...]\n  pulse render <out.wav> [--preset <name>] [--bars N] [--format pcm16|pcm24|f32] [--bpm N]\n  pulse qa [--preset <name>] [--bars N] [--json]\n  pulse export-blood [--preset <name>]\n  pulse mcp [--socket <path>]\n  pulse update-check [--json] [--allow-prerelease]\n  pulse --version | --help\n"
 }
 
 priv fn cli_fail(msg: str) -> CliParseFailure {
@@ -210,6 +211,18 @@ priv fn parse_gui_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
                 .Err(e) => return .Err(e),
             }
             launch.socket = .Some(s)
+        } else if a == "--theme" {
+            let tv = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if tv == "light" {
+                launch.light_theme = true
+            } else if tv == "dark" {
+                launch.light_theme = false
+            } else {
+                return .Err(cli_fail("invalid theme '$tv' (expected 'dark' or 'light')"))
+            }
         } else if a == "--frames" {
             let raw = match next_arg(args, mut i, a) {
                 .Ok(v) => v,

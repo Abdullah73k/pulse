@@ -66,12 +66,22 @@ priv struct InspectPayload {
     rms_r: f32
     lufs: f32
     stems: Vec<f32>
+    spectrum: Vec<f32>
 }
 
 @derive(std.Json)
 priv struct ScreenshotPayload {
     path: str
     saved: bool
+}
+
+@derive(std.Json)
+priv struct WavRenderPayload {
+    path: str
+    format: str
+    bars: u32
+    bytes: u64
+    bpm: f32
 }
 
 @derive(std.Json)
@@ -143,7 +153,7 @@ pub fn handle_control_cmd(
     now_ns: u64,
     on_audio: |move SynthCmd| -> (),
     on_screenshot: |str| -> bool,
-) -> ControlReply {
+) -> ControlReply needs { std.sys.Fs } {
     if now_ns > state.now_ns {
         state.now_ns = now_ns
     }
@@ -158,6 +168,11 @@ pub fn handle_control_cmd(
                 state.telemetry.stems[4u64],
                 state.telemetry.stems[5u64],
             ]
+            let spec_arr = analyze_spectrum_mono(state.telemetry.scope, state.telemetry.sample_rate)
+            let spectrum_vec: Vec<f32> = []
+            for bi in 0u64..SPECTRUM_BANDS {
+                spectrum_vec.push(spec_arr[bi])
+            }
             let payload = InspectPayload {
                 status: build_status_payload(state)
                 window_w: state.last_win_w
@@ -174,6 +189,7 @@ pub fn handle_control_cmd(
                 rms_r: state.telemetry.rms_r
                 lufs: state.telemetry.lufs_est
                 stems: stems_vec
+                spectrum: spectrum_vec
             }
             control_reply_ok(std.json.encode(payload))
         }
@@ -336,10 +352,37 @@ pub fn handle_control_cmd(
             control_reply_ok(std.json.encode(build_status_payload(state)))
         }
         .RunQa { bars } => {
-            control_reply_fail("RunQa (${bars} bars) is handled by CLI/PR #8 QA pipeline")
+            let clamped = if bars < 1u32 { 1u64 } else if bars > 8u32 { 8u64 } else { bars.to_u64() }
+            let rep = run_synth_qa(state.params, state.effective_pattern(), clamped)
+            state.push_log("RunQa ${clamped} bars -> passed=${rep.passed}")
+            control_reply_ok(rep.to_json())
         }
         .RenderWav { path, bars } => {
-            control_reply_fail("RenderWav (${path}, ${bars} bars) is handled by CLI/PR #8 WAV pipeline")
+            if path.is_empty() {
+                return control_reply_fail("render path cannot be empty")
+            }
+            let clamped = if bars < 1u32 { 1u32 } else if bars > 8u32 { 8u32 } else { bars }
+            let pat = state.effective_pattern()
+            let written: Option<u64> = try write_wav_file(
+                path,
+                state.params,
+                pat,
+                clamped.to_u64(),
+                WavFormat.Pcm24,
+            )
+            match written {
+                .Some(bytes) => {
+                    state.push_log("RenderWav ${path} (${bytes} bytes)")
+                    control_reply_ok(std.json.encode(WavRenderPayload {
+                        path: path.clone()
+                        format: WavFormat.Pcm24.name()
+                        bars: clamped
+                        bytes
+                        bpm: pat.bpm
+                    }))
+                }
+                .None => control_reply_fail("failed to render or write WAV to ${path}")
+            }
         }
         .ExportBlood => {
             let payload = BloodExportPayload {

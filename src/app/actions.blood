@@ -25,7 +25,7 @@ pub enum AppMsg {
 }
 
 /// Maps a computer keyboard character (`Z-M`, `Q-U`, and black-key sharps) to a `0..23` semitone.
-pub fn computer_key_semitone(ch: u32) -> Option<u8> {
+priv fn computer_key_semitone(ch: u32) -> Option<u8> {
     let lo = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
     match lo {
         122u32 => .Some(0u8)   // z -> C

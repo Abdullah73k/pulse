@@ -118,7 +118,7 @@ pub fn render_groove_buffer(
 
 /// Renders a deterministic mastered stereo preview for a named curated preset using the
 /// default 16-step groove pattern. Returns `.None` if `preset_name` is unknown.
-pub fn render_preset_preview(
+priv fn render_preset_preview(
     preset_name: str,
     bars: u64 = 2,
     master_lufs: f32 = DEFAULT_MASTER_LUFS,
