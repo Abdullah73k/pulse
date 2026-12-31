@@ -1,0 +1,257 @@
+/// 32-band logarithmic FFT spectrum analyzer and peak-hold smoother for the Liquid Glass
+/// visualizer and agent spectral inspection.
+namespace pulse
+
+pub const SPECTRUM_BANDS: u64 = 32
+pub const SPECTRUM_FFT_N: u64 = 2048
+pub const SPECTRUM_MIN_HZ: f32 = 30.0
+pub const SPECTRUM_MAX_HZ: f32 = 16000.0
+
+priv const SPECTRUM_FLOOR_DB: f32 = -72.0
+priv const SPECTRUM_CEIL_DB: f32 = -3.0
+priv const PEAK_HOLD_TICKS: u8 = 18u8
+
+/// Complete JSON-serializable 32-band spectrum snapshot for UI rendering and MCP inspection.
+@derive(Eq, Show, std.Json)
+pub struct SpectrumSnapshot {
+    pub bands: Vec<f32>
+    pub peaks: Vec<f32>
+    pub centroid_hz: f32
+    pub peak_hz: f32
+}
+
+/// Stateful per-frame 32-band spectrum smoother with fast attack, gentle decay, and peak-hold bars.
+pub struct SpectrumSmoother {
+    pub bands: [f32; 32]
+    pub peaks: [f32; 32]
+    priv hold_ticks: [u8; 32]
+}
+
+priv fn band_edge_hz(edge_idx: u64) -> f64 {
+    let lo = SPECTRUM_MIN_HZ.to_f64()
+    let hi = SPECTRUM_MAX_HZ.to_f64()
+    let frac = edge_idx.to_f64() / SPECTRUM_BANDS.to_f64()
+    lo * std.f64.pow(hi / lo, frac)
+}
+
+/// Geometric center frequency (Hz) of logarithmic spectrum band `band` (`0..32`).
+pub fn spectrum_band_center_hz(band: u64) -> f32 {
+    let b = if band >= SPECTRUM_BANDS { SPECTRUM_BANDS - 1 } else { band }
+    let lo = band_edge_hz(b)
+    let hi = band_edge_hz(b + 1)
+    std.f64.sqrt(lo * hi).to_f32()
+}
+
+/// Maps a frequency in Hz to its logarithmic band index (`0..32`).
+pub fn spectrum_band_for_hz(hz: f32) -> u64 {
+    if !std.f32.is_finite(hz) || hz <= SPECTRUM_MIN_HZ { return 0 }
+    if hz >= SPECTRUM_MAX_HZ { return SPECTRUM_BANDS - 1 }
+    let ratio = std.f64.ln(hz.to_f64() / SPECTRUM_MIN_HZ.to_f64())
+    let span = std.f64.ln(SPECTRUM_MAX_HZ.to_f64() / SPECTRUM_MIN_HZ.to_f64())
+    let idx = std.f64.floor((ratio / span) * SPECTRUM_BANDS.to_f64()).to_u64()
+    if idx >= SPECTRUM_BANDS { SPECTRUM_BANDS - 1 } else { idx }
+}
+
+priv fn db_to_norm_band(db: f32) -> f32 {
+    if !std.f32.is_finite(db) { return 0.0 }
+    let span = SPECTRUM_CEIL_DB - SPECTRUM_FLOOR_DB
+    let t = (db - SPECTRUM_FLOOR_DB) / span
+    if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+/// Computes a 32-band normalized spectrum (`[0.0, 1.0]` per band), spectral centroid (Hz), and
+/// dominant peak frequency (Hz) from mono `samples` using `audio.hann_window` + `audio.fft_radix2_inplace`.
+pub fn analyze_spectrum_detailed(samples: [f32], sample_rate: u32 = audio.SR) -> ([f32; 32], f32, f32) {
+    let out: [f32; 32] = [0.0; 32]
+    let total = samples.len()
+    if total == 0 { return (out, 0.0, 0.0) }
+
+    let sr = if sample_rate == 0u32 { audio.SR } else { sample_rate }
+    let width = if total < SPECTRUM_FFT_N { total } else { SPECTRUM_FFT_N }
+    let start = total - width
+    let win = audio.hann_window(width)
+
+    let re: Vec<f32> = Vec.filled(SPECTRUM_FFT_N, 0.0)
+    let im: Vec<f32> = Vec.filled(SPECTRUM_FFT_N, 0.0)
+    let win_sum: f64 = 0.0
+    for i in 0..width {
+        let s = samples[start + i]
+        let clean = if std.f32.is_finite(s) { s } else { 0.0 }
+        let w = win[i]
+        re[i] = clean * w
+        win_sum += w.to_f64()
+    }
+    if !(win_sum > 1.0e-12) { return (out, 0.0, 0.0) }
+
+    audio.fft_radix2_inplace(mut re, mut im, SPECTRUM_FFT_N)
+
+    let half = SPECTRUM_FFT_N / 2
+    let bin_hz = sr.to_f64() / SPECTRUM_FFT_N.to_f64()
+    // Coherent gain normalization: a full-scale 0 dBFS sine produces ~1.0 magnitude (0 dBFS).
+    let mag_scale = 2.0 / win_sum
+    let pow_scale = mag_scale * mag_scale
+
+    let best_bin: u64 = 0
+    let best_pow: f64 = 0.0
+    let num_hz: f64 = 0.0
+    let den_mag: f64 = 0.0
+
+    for k in 1..half {
+        let r = re[k].to_f64()
+        let m = im[k].to_f64()
+        let p = (r * r + m * m) * pow_scale
+        if p > best_pow {
+            best_pow = p
+            best_bin = k
+        }
+        let mag = std.f64.sqrt(p)
+        let hz = k.to_f64() * bin_hz
+        if hz >= SPECTRUM_MIN_HZ.to_f64() && hz <= SPECTRUM_MAX_HZ.to_f64() {
+            num_hz += hz * mag
+            den_mag += mag
+        }
+    }
+
+    for band in 0..SPECTRUM_BANDS {
+        let lo_hz = band_edge_hz(band)
+        let hi_hz = band_edge_hz(band + 1)
+        let lo_b = std.num.max(1u64, std.f64.floor(lo_hz / bin_hz).to_u64())
+        let hi_b = std.num.min(half, std.num.max(lo_b + 1, std.f64.ceil(hi_hz / bin_hz).to_u64()))
+        let band_pow: f64 = 0.0
+        for k in lo_b..hi_b {
+            let r = re[k].to_f64()
+            let m = im[k].to_f64()
+            band_pow += (r * r + m * m) * pow_scale
+        }
+        let db = if band_pow > 1.0e-12 {
+            (4.342944819032518 * std.f64.ln(band_pow)).to_f32()
+        } else {
+            -120.0
+        }
+        out[band] = db_to_norm_band(db)
+    }
+
+    let centroid = if den_mag > 1.0e-12 { (num_hz / den_mag).to_f32() } else { 0.0 }
+    let peak_hz = if best_pow > 1.0e-12 { (best_bin.to_f64() * bin_hz).to_f32() } else { 0.0 }
+    (out, centroid, peak_hz)
+}
+
+/// Computes 32 logarithmic FFT spectrum band heights in `[0.0, 1.0]` from mono `samples`.
+pub fn analyze_spectrum_mono(samples: [f32], sample_rate: u32 = audio.SR) -> [f32; 32] {
+    let (bands, _, _) = analyze_spectrum_detailed(samples, sample_rate)
+    bands
+}
+
+/// Computes 32 logarithmic FFT spectrum band heights in `[0.0, 1.0]` from the tail of stereo `buf`.
+pub fn analyze_spectrum_buffer(buf: audio.Buffer) -> [f32; 32] {
+    let frames = buf.frames()
+    if frames == 0 { return [0.0; 32] }
+    let width = if frames < SPECTRUM_FFT_N { frames } else { SPECTRUM_FFT_N }
+    let start = frames - width
+    let mono: Vec<f32> = Vec.with_capacity(width)
+    for i in 0..width {
+        let fi = (start + i) * 2
+        mono.push(0.5 * (buf.samples[fi] + buf.samples[fi + 1]))
+    }
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    analyze_spectrum_mono(mono.view_of(), sr)
+}
+
+/// Returns a complete JSON-serializable `SpectrumSnapshot` for the tail of stereo `buf`.
+pub fn spectrum_snapshot_from_buffer(buf: audio.Buffer) -> SpectrumSnapshot {
+    let frames = buf.frames()
+    let width = if frames < SPECTRUM_FFT_N { frames } else { SPECTRUM_FFT_N }
+    let start = frames - width
+    let mono: Vec<f32> = Vec.with_capacity(width)
+    for i in 0..width {
+        let fi = (start + i) * 2
+        mono.push(0.5 * (buf.samples[fi] + buf.samples[fi + 1]))
+    }
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    let (raw, centroid, peak_hz) = analyze_spectrum_detailed(mono.view_of(), sr)
+    let bands: Vec<f32> = Vec.with_capacity(SPECTRUM_BANDS)
+    let peaks: Vec<f32> = Vec.with_capacity(SPECTRUM_BANDS)
+    for i in 0..SPECTRUM_BANDS {
+        bands.push(raw[i])
+        peaks.push(raw[i])
+    }
+    SpectrumSnapshot { bands, peaks, centroid_hz: centroid, peak_hz }
+}
+
+pub fn SpectrumSmoother.new() -> SpectrumSmoother {
+    SpectrumSmoother {
+        bands: [0.0; 32]
+        peaks: [0.0; 32]
+        hold_ticks: [0u8; 32]
+    }
+}
+
+pub fn SpectrumSmoother.reset(mut sm: SpectrumSmoother) {
+    for i in 0..SPECTRUM_BANDS {
+        sm.bands[i] = 0.0
+        sm.peaks[i] = 0.0
+        sm.hold_ticks[i] = 0u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smooth_spectrum_step(mut sm: SpectrumSmoother, raw: [f32; 32], dt_sec: f32) {
+    let dt = if !std.f32.is_finite(dt_sec) || dt_sec <= 0.0 {
+        1.0 / 60.0
+    } else if dt_sec > 0.25 {
+        0.25
+    } else {
+        dt_sec
+    }
+    let rise_alpha = 1.0 - std.f32.exp(-dt * 42.0)
+    let fall_alpha = 1.0 - std.f32.exp(-dt * 11.0)
+    let peak_drop = dt * 0.42
+
+    for i in 0..SPECTRUM_BANDS {
+        let target = if !std.f32.is_finite(raw[i]) || raw[i] < 0.0 {
+            0.0
+        } else if raw[i] > 1.0 {
+            1.0
+        } else {
+            raw[i]
+        }
+        let cur = sm.bands[i]
+        let alpha = if target >= cur { rise_alpha } else { fall_alpha }
+        let next = cur + alpha * (target - cur)
+        sm.bands[i] = if next < 0.0005 { 0.0 } else { next }
+
+        if sm.bands[i] >= sm.peaks[i] {
+            sm.peaks[i] = sm.bands[i]
+            sm.hold_ticks[i] = PEAK_HOLD_TICKS
+        } else if sm.hold_ticks[i] > 0u8 {
+            sm.hold_ticks[i] -= 1u8
+        } else {
+            let dropped = sm.peaks[i] - peak_drop
+            sm.peaks[i] = if dropped > sm.bands[i] { dropped } else { sm.bands[i] }
+        }
+    }
+}
+
+/// Advances the smoothed band bars and peak-hold markers by `dt_sec` with zero heap allocations.
+pub fn SpectrumSmoother.update(mut sm: SpectrumSmoother, raw: [f32; 32], dt_sec: f32) {
+    smooth_spectrum_step(mut sm, raw, dt_sec)
+}
+
+/// Copies the smoother's current bands and peak-hold values into a JSON-serializable `SpectrumSnapshot`.
+pub fn SpectrumSmoother.to_snapshot(
+    sm: SpectrumSmoother,
+    centroid_hz: f32 = 0.0,
+    peak_hz: f32 = 0.0,
+) -> SpectrumSnapshot {
+    let bands: Vec<f32> = Vec.with_capacity(SPECTRUM_BANDS)
+    let peaks: Vec<f32> = Vec.with_capacity(SPECTRUM_BANDS)
+    for i in 0..SPECTRUM_BANDS {
+        bands.push(sm.bands[i])
+        peaks.push(sm.peaks[i])
+    }
+    SpectrumSnapshot { bands, peaks, centroid_hz, peak_hz }
+}
+
+pub fn SpectrumSnapshot.to_json(snap: SpectrumSnapshot) -> str {
+    std.json.encode<SpectrumSnapshot>(snap)
+}

@@ -1,0 +1,157 @@
+/// Deterministic offline groovebox renderer and 16/24/32-bit WAV exporter.
+namespace pulse
+
+pub const DEFAULT_MASTER_LUFS: f32 = -14.0
+pub const DEFAULT_CEILING_DBTP: f32 = -1.0
+pub const DEFAULT_RENDER_SEED: u64 = 0x5075_6C73u64
+
+priv const MIN_RENDER_BARS: u64 = 1
+priv const MAX_RENDER_BARS: u64 = 64
+priv const LOOP_XFADE_FRAMES: u64 = 128
+
+/// Output PCM / IEEE-float encoding for exported WAV files.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WavFormat {
+    Pcm16
+    Pcm24
+    Float32
+}
+
+pub fn WavFormat.name(fmt: WavFormat) -> str {
+    match fmt {
+        .Pcm16 => "pcm16"
+        .Pcm24 => "pcm24"
+        .Float32 => "float32"
+    }
+}
+
+pub fn WavFormat.bits_per_sample(fmt: WavFormat) -> u16 {
+    match fmt {
+        .Pcm16 => 16u16
+        .Pcm24 => 24u16
+        .Float32 => 32u16
+    }
+}
+
+pub fn WavFormat.from_name(raw: str) -> Option<WavFormat> {
+    let key = std.text.trim(raw).lower()
+    match key {
+        "16" | "i16" | "pcm16" | "int16" => .Some(.Pcm16)
+        "24" | "i24" | "pcm24" | "int24" => .Some(.Pcm24)
+        "32" | "f32" | "float32" | "float" => .Some(.Float32)
+        _ => .None
+    }
+}
+
+priv fn clamp_bars(bars: u64) -> u64 {
+    if bars < MIN_RENDER_BARS {
+        MIN_RENDER_BARS
+    } else if bars > MAX_RENDER_BARS {
+        MAX_RENDER_BARS
+    } else {
+        bars
+    }
+}
+
+priv fn clamp_lufs(lufs: f32) -> f32 {
+    if !std.f32.is_finite(lufs) { return DEFAULT_MASTER_LUFS }
+    if lufs < -36.0 { -36.0 } else if lufs > -6.0 { -6.0 } else { lufs }
+}
+
+/// Blends the post-loop overlap tail into the opening frames so free-running analog oscillators
+/// and spatial reverb/delay tails wrap seamlessly without a loop-boundary click.
+priv fn stitch_loop_tail(mut buf: audio.Buffer, tail: audio.Buffer) {
+    let frames = buf.frames()
+    let tail_frames = tail.frames()
+    let n = if frames < tail_frames { frames } else { tail_frames }
+    if n < 2 { return }
+    let inv = 1.0 / (n + 1).to_f64()
+    for k in 0..n {
+        let phase = (k + 1).to_f64() * inv
+        let w_head = (0.5 - 0.5 * std.f64.cos(3.141592653589793 * phase)).to_f32()
+        let w_tail = 1.0 - w_head
+        let i = k * 2
+        buf.samples[i] = buf.samples[i] * w_head + tail.samples[i] * w_tail
+        buf.samples[i + 1] = buf.samples[i + 1] * w_head + tail.samples[i + 1] * w_tail
+    }
+}
+
+/// Renders an unmastered deterministic stereo 48 kHz loop of `bars` bars (with 1-bar FX preroll
+/// and cyclic tail crossfade so bar 1 opens with natural reverb/delay ambience).
+pub fn render_raw_groove_buffer(
+    params: SynthParams,
+    pattern: SequencerPattern,
+    bars: u64,
+    seed: u64 = DEFAULT_RENDER_SEED,
+) -> audio.Buffer {
+    let clean_pat = pattern.sanitized()
+    let n_bars = clamp_bars(bars)
+    let bar_f = clean_pat.bar_frames()
+    let total_f = bar_f * n_bars
+
+    let eng = SynthEngine.new(seed)
+    eng.set_params(params)
+    eng.load_pattern(clean_pat)
+    eng.set_playing(true)
+
+    // 1-bar preroll warms up reverb/delay tails and sidechain ducker before frame 0.
+    let _ = eng.render_to_buffer(bar_f)
+    let raw = eng.render_to_buffer(total_f)
+    let tail = eng.render_to_buffer(LOOP_XFADE_FRAMES)
+    stitch_loop_tail(mut raw, tail)
+    raw
+}
+
+/// Renders a mastered deterministic stereo 48 kHz loop of `bars` bars targeted to `master_lufs`
+/// (with `-1.0 dBTP` true-peak ceiling and cyclic loop mastering).
+pub fn render_groove_buffer(
+    params: SynthParams,
+    pattern: SequencerPattern,
+    bars: u64,
+    master_lufs: f32 = DEFAULT_MASTER_LUFS,
+    seed: u64 = DEFAULT_RENDER_SEED,
+) -> audio.Buffer {
+    let raw = render_raw_groove_buffer(params, pattern, bars, seed)
+    let target = clamp_lufs(master_lufs)
+    audio.master_loop(raw, target, DEFAULT_CEILING_DBTP, 250.0)
+}
+
+/// Renders a deterministic mastered stereo preview for a named curated preset using the
+/// default 16-step groove pattern. Returns `.None` if `preset_name` is unknown.
+pub fn render_preset_preview(
+    preset_name: str,
+    bars: u64 = 2,
+    master_lufs: f32 = DEFAULT_MASTER_LUFS,
+    seed: u64 = DEFAULT_RENDER_SEED,
+) -> Option<audio.Buffer> {
+    let entry = preset_by_name(preset_name) ?? return .None
+    let pat = pattern_at(0)
+    .Some(render_groove_buffer(entry.params, pat, bars, master_lufs, seed))
+}
+
+/// Encodes stereo `buf` into RIFF/WAVE bytes in 16-bit PCM, 24-bit PCM, or 32-bit IEEE float.
+pub fn encode_wav_bytes(buf: audio.Buffer, fmt: WavFormat) -> Vec<u8> fails { audio.Error } {
+    match fmt {
+        .Pcm16 => audio.encode_wav_i16(buf)?
+        .Pcm24 => audio.encode_wav_i24(buf)?
+        .Float32 => audio.encode_wav_f32(buf)?
+    }
+}
+
+/// Renders a mastered `bars`-bar groovebox loop, encodes it to WAV (`fmt`), writes it to `path`,
+/// and returns the number of bytes written.
+pub fn write_wav_file(
+    path: str,
+    params: SynthParams,
+    pattern: SequencerPattern,
+    bars: u64,
+    fmt: WavFormat = WavFormat.Pcm24,
+    master_lufs: f32 = DEFAULT_MASTER_LUFS,
+    seed: u64 = DEFAULT_RENDER_SEED,
+) -> u64 needs { std.sys.Fs } fails { audio.Error, std.sys.IoError } {
+    let mix = render_groove_buffer(params, pattern, bars, master_lufs, seed)
+    let bytes = encode_wav_bytes(mix, fmt)?
+    let byte_len = bytes.len()
+    std.sys.Fs.write(path, bytes)?
+    byte_len
+}
