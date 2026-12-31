@@ -1,0 +1,270 @@
+/// Collapsible spring-animated Apple Liquid Glass live Blood score code inspector drawer with
+/// semantic syntax highlighting, tabular line numbers, and tactile Copy / Export actions.
+namespace pulse
+
+pub const CODE_LINE_MAX_SPANS: u64 = 5u64
+
+/// Semantic syntax highlighting token categories for live Blood synth score inspection.
+@derive(Copy, Eq, Show)
+pub enum CodeTokenKind {
+    Plain
+    Keyword
+    TypeName
+    Number
+    StringLit
+    Comment
+    Symbol
+}
+
+/// One syntax-colored span inside a `CodeLine`.
+pub struct CodeSpan {
+    pub kind: CodeTokenKind = CodeTokenKind.Plain
+    pub text: str = ""
+}
+
+/// One pre-tokenized source line rendered in `FACE_MONO` with zero per-frame allocations.
+pub struct CodeLine {
+    pub number_text: str
+    pub span_count: u8
+    pub spans: [CodeSpan; 5]
+}
+
+/// Actions emitted by `draw_code_drawer`.
+@derive(Copy, Eq, Show)
+pub enum CodeDrawerAction {
+    Toggle
+    Copy
+    Export
+}
+
+/// Pure view model for the collapsible live Blood code inspector drawer.
+pub struct CodeDrawerModel {
+    pub open: bool = true
+    pub title: str = "LIVE BLOOD SCORE"
+    pub file_hint: str = "aurora_pad.blood · 8 lines"
+    pub copied: bool = false
+    pub open_height: f32 = 132.0
+}
+
+/// Convenience constructor for a syntax-highlighted `CodeLine` from up to 5 spans.
+pub fn code_line(
+    number_text: str,
+    s0: CodeSpan,
+    s1: CodeSpan = CodeSpan {},
+    s2: CodeSpan = CodeSpan {},
+    s3: CodeSpan = CodeSpan {},
+    s4: CodeSpan = CodeSpan {},
+) -> CodeLine {
+    let n: u8 = if !s4.text.is_empty() {
+        5u8
+    } else if !s3.text.is_empty() {
+        4u8
+    } else if !s2.text.is_empty() {
+        3u8
+    } else if !s1.text.is_empty() {
+        2u8
+    } else if !s0.text.is_empty() {
+        1u8
+    } else {
+        0u8
+    }
+    CodeLine {
+        number_text: number_text.clone()
+        span_count: n
+        spans: [s0.clone(), s1.clone(), s2.clone(), s3.clone(), s4.clone()]
+    }
+}
+
+/// Returns a curated sample live Blood synth patch for previews and visual showcase tests.
+pub fn sample_blood_score() -> [CodeLine; 7] {
+    [
+        code_line(
+            "01",
+            CodeSpan { kind: .Comment, text: "// Live Pulse patch · synced with MCP session" },
+        ),
+        code_line(
+            "02",
+            CodeSpan { kind: .Keyword, text: "pub fn " },
+            CodeSpan { kind: .Symbol, text: "aurora_pad" },
+            CodeSpan { kind: .Plain, text: "() -> " },
+            CodeSpan { kind: .TypeName, text: "Patch" },
+            CodeSpan { kind: .Plain, text: " {" },
+        ),
+        code_line(
+            "03",
+            CodeSpan { kind: .Plain, text: "    " },
+            CodeSpan { kind: .TypeName, text: "Patch" },
+            CodeSpan { kind: .Plain, text: " { name: " },
+            CodeSpan { kind: .StringLit, text: "\"Aurora Glass\"" },
+            CodeSpan { kind: .Plain, text: ", voices: 6u8" },
+        ),
+        code_line(
+            "04",
+            CodeSpan { kind: .Plain, text: "        cutoff_hz: " },
+            CodeSpan { kind: .Number, text: "2420.0" },
+            CodeSpan { kind: .Plain, text: ", resonance: " },
+            CodeSpan { kind: .Number, text: "0.38" },
+            CodeSpan { kind: .Comment, text: " // MCP animated" },
+        ),
+        code_line(
+            "05",
+            CodeSpan { kind: .Plain, text: "        detune_cents: " },
+            CodeSpan { kind: .Number, text: "9.5" },
+            CodeSpan { kind: .Plain, text: ", drive: " },
+            CodeSpan { kind: .Number, text: "0.24" },
+        ),
+        code_line(
+            "06",
+            CodeSpan { kind: .Plain, text: "        reverb_mix: " },
+            CodeSpan { kind: .Number, text: "0.46" },
+            CodeSpan { kind: .Plain, text: ", delay_sync: " },
+            CodeSpan { kind: .StringLit, text: "\"1/8D\"" },
+            CodeSpan { kind: .Plain, text: " }" },
+        ),
+        code_line(
+            "07",
+            CodeSpan { kind: .Plain, text: "}" },
+        ),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn token_color(pal: StudioPalette, kind: CodeTokenKind) -> ui.Color {
+    match kind {
+        .Plain => pal.text_primary
+        .Keyword => pal.accent_violet
+        .TypeName => pal.accent_cyan
+        .Number => pal.accent_amber
+        .StringLit => pal.accent_emerald
+        .Comment => pal.text_muted
+        .Symbol => pal.accent_crimson
+    }
+}
+
+/// Renders the collapsible Liquid Glass Blood code drawer with smooth spring expand/collapse.
+pub fn draw_code_drawer<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: CodeDrawerModel,
+    lines: [CodeLine],
+    theme: ui.tokens.Theme,
+    map: fn(CodeDrawerAction) -> Msg,
+) {
+    let pal = studio_palette(theme)
+    let target_h = if model.open { model.open_height } else { 0.0 }
+
+    glass_card(mut v, key, theme, .Fill, .Hug, 10.0, 8.0) { mut v =>
+        let cur_h = v.spring("drawer_h", target_h, motion_drawer())
+
+        // Always-visible slim header strip.
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            let tog_st = v.style(ui.Style {
+                bg: .Some(pal.pill_bg)
+                hover_bg: .Some(pal.pill_hover)
+                pressed_bg: .Some(pal.pill_pressed)
+                border: .Some(pal.rim_pill)
+                border_w: 0.65
+                corners: .Capsule
+                glass: .Pill
+                glass_rim: .Some(studio_pill_rim(theme))
+                pad: ui.Insets.xy(10.0, 4.0)
+                animate: true
+            })
+            let title_st = v.style(ui.Style {
+                color: .Some(pal.text_primary)
+                font: font_section()
+                text_trim: .Cap
+            })
+            v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("toggle", ui.Box { style: tog_st, w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                    v.on_click(map(CodeDrawerAction.Toggle))
+                    v.describe_label(model.title)
+                    v.system_symbol(
+                        "chev",
+                        if model.open { "chevron.down" } else { "chevron.right" },
+                        11.0,
+                        10.0,
+                        2u8,
+                        ui.IconTint.Color { color: pal.text_secondary },
+                    )
+                    v.system_symbol(
+                        "code_sym",
+                        "chevron.left.forwardslash.chevron.right",
+                        13.0,
+                        10.5,
+                        2u8,
+                        ui.IconTint.Color { color: pal.accent_violet },
+                    )
+                    v.text("title", model.title, title_st)
+                }
+                glass_badge(mut v, "file", model.file_hint, theme, .Violet, false)
+            }
+
+            v.row("actions", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_button(
+                    mut v,
+                    "copy",
+                    if model.copied { "Copied" } else { "Copy Blood" },
+                    GlassButtonStyle {
+                        symbol: if model.copied { "checkmark" } else { "doc.on.doc" }
+                        tone: if model.copied { .Primary } else { .Secondary }
+                        accent: if model.copied { .Emerald } else { .Cyan }
+                    },
+                    theme,
+                    map(CodeDrawerAction.Copy),
+                )
+                glass_button(
+                    mut v,
+                    "export",
+                    "Export .blood",
+                    GlassButtonStyle { symbol: "square.and.arrow.up", accent: .Violet },
+                    theme,
+                    map(CodeDrawerAction.Export),
+                )
+            }
+        }
+
+        // Spring-animated scrollable Blood source pane.
+        if cur_h > 4.0 {
+            let pane_st = v.style(ui.Style {
+                bg: .Some(pal.well_bg)
+                border: .Some(pal.border_subtle)
+                border_w: 0.75
+                corners: .Rounded
+                radius: RADIUS_WELL
+                pad: ui.Insets.xy(10.0, 8.0)
+            })
+            let num_st = v.style(ui.Style {
+                color: .Some(pal.text_muted)
+                font: font_readout(10.5, .Right)
+            })
+            v.scroll("scroll", ui.Box { style: pane_st, w: .Fill, h: .Fixed { pt: cur_h }, gap: 2.0 }) { mut v =>
+                for li in 0u64..lines.len {
+                    let line = lines[li]
+                    let span_n = if line.span_count.to_u64() > CODE_LINE_MAX_SPANS {
+                        CODE_LINE_MAX_SPANS
+                    } else {
+                        line.span_count.to_u64()
+                    }
+                    v.row_at("ln", li, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                        v.text_box("num", line.number_text, .Fixed { pt: 20.0 }, .Fixed { pt: 15.0 }, num_st)
+                        v.row("spans", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 0.0 }) { mut v =>
+                            for si in 0u64..span_n {
+                                let sp = line.spans[si]
+                                if !sp.text.is_empty() {
+                                    let tok_st = v.style(ui.Style {
+                                        color: .Some(token_color(pal, sp.kind))
+                                        font: font_code(11.0)
+                                    })
+                                    v.row_at("t", si, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                                        v.text("s", sp.text, tok_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

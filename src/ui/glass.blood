@@ -1,0 +1,365 @@
+/// Reusable Apple Liquid Glass surface primitives and native macOS window backdrop helpers.
+namespace pulse
+
+/// Native macOS 26/27 whole-window backdrop configuration passed to `ui.Window.set_glass`.
+/// Uses behind-window HUD frost with calibrated neutral tint and subtle glass opacity so custom
+/// dark studio rims never clash with Apple's bright system edge highlight.
+pub fn studio_glass_knobs(theme: ui.tokens.Theme, corner_radius: f32) -> ui.GlassKnobs {
+    match theme {
+        .Dark => ui.GlassKnobs {
+            glass_opacity: 0.0
+            frost_opacity: 0.88
+            tint_alpha: 0.46
+            corner_radius
+            tint_rgb: 0x0B0E16u32
+            style: ui.GlassStyle.Regular
+            appearance: ui.GlassAppearance.Dark
+        }
+        .Light => ui.GlassKnobs {
+            glass_opacity: 0.0
+            frost_opacity: 0.86
+            tint_alpha: 0.38
+            corner_radius
+            tint_rgb: 0xEAEEF5u32
+            style: ui.GlassStyle.Regular
+            appearance: ui.GlassAppearance.Light
+        }
+    }
+}
+
+/// Atmospheric full-window backdrop combining a subtle vertical studio gradient with ambient
+/// accent wash, looking rich in headless Metal PNGs and letting desktop frost breathe live.
+@inline
+pub fn glass_backdrop<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    theme: ui.tokens.Theme,
+    pad: f32,
+    gap: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let pal = studio_palette(theme)
+    let root_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: pal.canvas_top
+            to: pal.canvas_bottom
+            vertical: true
+            rim_alpha: 0.0
+        })
+    })
+    let glow_top_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: pal.accent_cyan.with_alpha(if pal.dark { 0.055 } else { 0.045 })
+            to: pal.accent_cyan.with_alpha(0.0)
+            vertical: true
+            rim_alpha: 0.0
+        })
+    })
+    let glow_bot_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: pal.accent_crimson.with_alpha(0.0)
+            to: pal.accent_crimson.with_alpha(if pal.dark { 0.050 } else { 0.035 })
+            vertical: true
+            rim_alpha: 0.0
+        })
+    })
+    let content_st = v.style(ui.Style { pad: ui.Insets.all(pad) })
+    v.stack(key, ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("ambient", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.rect("wash_top", ui.Box { style: glow_top_st, w: .Fill, h: .Fixed { pt: 180.0 } })
+            v.spacer("wash_mid", .Fill, .Fill)
+            v.rect("wash_bot", ui.Box { style: glow_bot_st, w: .Fill, h: .Fixed { pt: 160.0 } })
+        }
+        v.col("body", ui.Box { style: content_st, w: .Fill, h: .Fill, gap }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+/// Layered Apple Liquid Glass card with continuous squircle corners, specular inner rim, and shadow.
+@inline
+pub fn glass_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    theme: ui.tokens.Theme,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    pad: f32,
+    gap: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let pal = studio_palette(theme)
+    let st = v.style(ui.Style {
+        bg: .Some(pal.card_bg)
+        border: .Some(pal.rim_card)
+        border_w: 0.65
+        corners: .Squircle
+        radius: RADIUS_CARD
+        glass: .Surface
+        glass_rim: .Some(studio_card_rim(theme, false))
+        shadow_blur: 16.0
+        shadow_dy: 5.0
+        shadow_alpha: pal.shadow_alpha * 0.72
+        pad: ui.Insets.all(pad)
+    })
+    v.col(key, ui.Box { style: st, w, h, gap }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Recessed acoustic instrument well (for oscilloscope, meters, and syntax-highlighted code).
+@inline
+pub fn glass_well<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    theme: ui.tokens.Theme,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    pad: f32,
+    gap: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let pal = studio_palette(theme)
+    let st = v.style(ui.Style {
+        bg: .Some(pal.well_bg)
+        border: .Some(pal.border_subtle)
+        border_w: 0.75
+        corners: .Squircle
+        radius: RADIUS_WELL
+        pad: ui.Insets.all(pad)
+    })
+    v.col(key, ui.Box { style: st, w, h, gap }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Capsule-shaped Liquid Glass pill container with specular edge lighting.
+@inline
+pub fn glass_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    theme: ui.tokens.Theme,
+    active: bool,
+    accent: StudioAccent,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let pal = studio_palette(theme)
+    let acc = accent_color(pal, accent)
+    let bg = if active {
+        acc.with_alpha(if pal.dark { 0.24 } else { 0.16 })
+    } else {
+        pal.pill_bg
+    }
+    let rim = if active { acc.with_alpha(0.55) } else { pal.rim_pill }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(rim)
+        border_w: 0.65
+        corners: .Capsule
+        glass: .Pill
+        glass_rim: .Some(studio_pill_rim(theme))
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Compact Liquid Glass status badge with cap-trimmed tabular typography.
+pub fn glass_badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    theme: ui.tokens.Theme,
+    accent: StudioAccent,
+    filled: bool,
+) {
+    let pal = studio_palette(theme)
+    let acc = accent_color(pal, accent)
+    let bg = if filled {
+        acc.with_alpha(if pal.dark { 0.24 } else { 0.15 })
+    } else {
+        pal.pill_bg
+    }
+    let border_col = if filled { acc.with_alpha(0.48) } else { pal.border_subtle }
+    let ink = if filled {
+        if pal.dark {
+            ui.Color.over_srgb(acc, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.72)
+        } else {
+            pal.text_primary
+        }
+    } else {
+        pal.text_secondary
+    }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border_col)
+        border_w: 0.65
+        corners: .Capsule
+        glass: .Pill
+        glass_rim: .Some(studio_pill_rim(theme))
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(ink)
+        font: font_readout(10.5, .Center)
+        text_trim: .Cap
+    })
+    v.row(key, ui.Box { style: box_st, w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.text("label", text, txt_st)
+    }
+}
+
+/// Header content passed to `glass_section_header`.
+pub struct GlassHeader {
+    pub title: str
+    pub symbol: str = ""
+    pub detail: str = ""
+    pub accent: StudioAccent = StudioAccent.Cyan
+}
+
+/// Visual emphasis for `glass_button`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GlassButtonTone {
+    Secondary
+    Primary
+}
+
+/// Compositing layer for `glass_button` (`Overlay` renders above macOS `QUAD_FROST` blur).
+@derive(Copy, Eq, Hash, Show)
+pub enum GlassLayer {
+    Base
+    Overlay
+}
+
+/// Visual style passed to `glass_button` (keeps label separate so callers pass borrowed `str` zero-alloc).
+pub struct GlassButtonStyle {
+    pub symbol: str = ""
+    pub tone: GlassButtonTone = GlassButtonTone.Secondary
+    pub accent: StudioAccent = StudioAccent.Cyan
+    pub layer: GlassLayer = GlassLayer.Base
+}
+
+/// Consistent section header row: tinted SF Symbol + semibold section title + optional right readout.
+pub fn glass_section_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    header: GlassHeader,
+    theme: ui.tokens.Theme,
+) {
+    let pal = studio_palette(theme)
+    let acc = accent_color(pal, header.accent)
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: font_section()
+        text_trim: .Cap
+    })
+    let detail_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: font_readout(10.5, .Right)
+        text_trim: .Cap
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            if !header.symbol.is_empty() {
+                v.system_symbol("sym", header.symbol, 14.0, 11.5, 2u8, ui.IconTint.Color { color: acc })
+            }
+            v.text("title", header.title, title_st)
+        }
+        if !header.detail.is_empty() {
+            v.text("detail", header.detail, detail_st)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn primary_button_fill(accent: StudioAccent) -> ui.Color {
+    match accent {
+        .Crimson => ui.Color.from_rgb(0xC8243Eu32, 0.96)
+        .Cyan => ui.Color.from_rgb(0x0B749Bu32, 0.96)
+        .Amber => ui.Color.from_rgb(0xA45B00u32, 0.96)
+        .Violet => ui.Color.from_rgb(0x6B3FD1u32, 0.96)
+        .Emerald => ui.Color.from_rgb(0x117A55u32, 0.96)
+    }
+}
+
+/// Tactile Liquid Glass studio button (`>= 28 pt` height) with optional SF Symbol and hover/press polish.
+pub fn glass_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    spec: GlassButtonStyle,
+    theme: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    let pal = studio_palette(theme)
+    let primary = spec.tone is GlassButtonTone.Primary
+    let overlay = spec.layer is GlassLayer.Overlay
+    let rest_bg = if primary {
+        primary_button_fill(spec.accent)
+    } else {
+        pal.pill_bg
+    }
+    let hov_bg = if primary {
+        ui.Color.over_srgb(rest_bg, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.12)
+    } else {
+        pal.pill_hover
+    }
+    let prs_bg = if primary {
+        ui.Color.over_srgb(rest_bg, ui.Color.from_rgb(0x000000u32, 1.0), 0.12)
+    } else {
+        pal.pill_pressed
+    }
+    let rim_col = if primary {
+        ui.Color.from_rgb(0xFFFFFFu32, 0.28)
+    } else {
+        pal.rim_pill
+    }
+    let ink = if primary {
+        ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    } else {
+        pal.text_primary
+    }
+    let btn_st = v.style(ui.Style {
+        bg: .Some(rest_bg)
+        hover_bg: .Some(hov_bg)
+        pressed_bg: .Some(prs_bg)
+        border: .Some(rim_col)
+        border_w: 0.65
+        corners: .Capsule
+        glass: .Pill
+        glass_rim: .Some(studio_pill_rim(theme))
+        overlay
+        blocks_input: false
+        pad: ui.Insets.xy(12.0, 5.0)
+        animate: true
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ink)
+        font: font_label()
+        text_trim: .Cap
+        overlay
+    })
+    v.row(key, ui.Box { style: btn_st, w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        if !spec.symbol.is_empty() {
+            v.icon(
+                "sym",
+                spec.symbol,
+                ui.Size.new(13.0, 13.0),
+                ui.IconSpec {
+                    kind: .Symbol
+                    weight: 2u8
+                    pt_size: 11.5
+                    tint: .Color { color: ink }
+                    overlay
+                },
+            )
+        }
+        if !label.is_empty() {
+            v.text("label", label, lbl_st)
+        }
+    }
+}

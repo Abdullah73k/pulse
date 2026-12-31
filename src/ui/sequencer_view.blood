@@ -1,0 +1,272 @@
+/// 16-step Apple Liquid Glass drum and synth pattern sequencer matrix with beat grouping,
+/// glowing playhead column, accent velocity pips, and per-lane mute toggles.
+namespace pulse
+
+pub const SEQUENCER_STEPS: u64 = 16u64
+pub const SEQUENCER_MAX_LANES: u64 = 5u64
+
+/// Actions emitted by `draw_sequencer_matrix`.
+@derive(Copy, Eq, Show)
+pub enum SequencerAction {
+    ToggleStep { lane: u8, step: u8 }
+    ToggleAccent { lane: u8, step: u8 }
+    ToggleMute { lane: u8 }
+    TogglePlay
+    ClearPattern
+}
+
+/// One instrument lane in the 16-step sequencer (`steps[i]`: `0` off, `1` active, `2` accented).
+pub struct SequencerLane {
+    pub name: str
+    pub accent: StudioAccent
+    pub steps: [u8; 16]
+    pub muted: bool = false
+}
+
+/// Pure view model for the 5-lane x 16-step Liquid Glass groovebox matrix.
+pub struct SequencerModel {
+    pub lanes: [SequencerLane; 5]
+    pub lane_count: u8 = 5u8
+    pub playing: bool = false
+    pub current_step: u8 = 0u8
+    pub bpm_text: str = "124 BPM"
+    pub swing_text: str = "SWING 14%"
+    pub pattern_text: str = "PATTERN A · 16"
+}
+
+/// Pure helper returning the next step velocity after a primary click (`0 -> 1`, `>0 -> 0`).
+pub fn sequencer_toggle_step(cur: u8) -> u8 {
+    if cur == 0u8 { 1u8 } else { 0u8 }
+}
+
+/// Pure helper returning the next step velocity after a secondary accent click (`2 -> 1`, else `2`).
+pub fn sequencer_toggle_accent(cur: u8) -> u8 {
+    if cur >= 2u8 { 1u8 } else { 2u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_num_label(step: u64) -> str {
+    match step {
+        0u64 => "1"
+        1u64 => "2"
+        2u64 => "3"
+        3u64 => "4"
+        4u64 => "5"
+        5u64 => "6"
+        6u64 => "7"
+        7u64 => "8"
+        8u64 => "9"
+        9u64 => "10"
+        10u64 => "11"
+        11u64 => "12"
+        12u64 => "13"
+        13u64 => "14"
+        14u64 => "15"
+        _ => "16"
+    }
+}
+
+/// Renders the complete 16-step Liquid Glass groovebox matrix inside a glass studio card.
+pub fn draw_sequencer_matrix<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: SequencerModel,
+    theme: ui.tokens.Theme,
+    map: fn(SequencerAction) -> Msg,
+) {
+    let pal = studio_palette(theme)
+    let lanes_n = if model.lane_count.to_u64() > SEQUENCER_MAX_LANES {
+        SEQUENCER_MAX_LANES
+    } else {
+        model.lane_count.to_u64()
+    }
+
+    glass_card(mut v, key, theme, .Fill, .Hug, 12.0, 8.0) { mut v =>
+        // Top transport & status strip.
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                v.system_symbol("sym", "square.grid.4x4.fill", 14.0, 12.0, 2u8, ui.IconTint.Color { color: pal.accent_crimson })
+                let title_st = v.style(ui.Style {
+                    color: .Some(pal.text_secondary)
+                    font: font_section()
+                    text_trim: .Cap
+                })
+                v.text("title", "STEP SEQUENCER", title_st)
+                glass_badge(mut v, "pat", model.pattern_text, theme, .Crimson, false)
+            }
+            v.row("controls", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_badge(mut v, "bpm", model.bpm_text, theme, .Amber, false)
+                glass_badge(mut v, "swing", model.swing_text, theme, .Cyan, false)
+                glass_button(
+                    mut v,
+                    "play",
+                    if model.playing { "Stop" } else { "Play" },
+                    GlassButtonStyle {
+                        symbol: if model.playing { "stop.fill" } else { "play.fill" }
+                        tone: if model.playing { .Primary } else { .Secondary }
+                        accent: .Crimson
+                    },
+                    theme,
+                    map(SequencerAction.TogglePlay),
+                )
+                glass_button(
+                    mut v,
+                    "clear",
+                    "Clear",
+                    GlassButtonStyle { symbol: "eraser", accent: .Amber },
+                    theme,
+                    map(SequencerAction.ClearPattern),
+                )
+            }
+        }
+
+        // Beat ruler (4 groups of 4 steps with live playhead marker).
+        v.row("ruler", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.spacer("lane_pad", .Fixed { pt: 92.0 }, .Fixed { pt: 14.0 })
+            v.row("beats", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                for beat in 0u64..4u64 {
+                    v.row_at("b", beat, ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                        for sub in 0u64..4u64 {
+                            let step = beat * 4u64 + sub
+                            let is_head = model.playing && step == model.current_step.to_u64()
+                            let is_downbeat = sub == 0u64
+                            let ink = if is_head {
+                                pal.accent_cyan
+                            } else if is_downbeat {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            }
+                            let st = v.style(ui.Style {
+                                color: .Some(ink)
+                                font: font_readout(9.5, .Center)
+                                text_trim: .Cap
+                            })
+                            v.row_at("s", sub, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("n", step_num_label(step), st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Instrument lanes with mute button + 16 tactile Liquid Glass step pads.
+        for lane_ix in 0u64..lanes_n {
+            let lane = model.lanes[lane_ix]
+            let acc = accent_color(pal, lane.accent)
+            let mute_bg = if lane.muted {
+                pal.well_bg
+            } else {
+                pal.pill_bg
+            }
+            let mute_rim = if lane.muted {
+                pal.border_subtle
+            } else {
+                acc.with_alpha(0.45)
+            }
+            let mute_st = v.style(ui.Style {
+                bg: .Some(mute_bg)
+                hover_bg: .Some(pal.pill_hover)
+                pressed_bg: .Some(pal.pill_pressed)
+                border: .Some(mute_rim)
+                border_w: 0.65
+                corners: .Squircle
+                radius: RADIUS_PAD
+                pad: ui.Insets.xy(8.0, 4.0)
+                animate: true
+            })
+            let led_st = v.style(ui.Style {
+                bg: .Some(if lane.muted { pal.text_muted.with_alpha(0.32) } else { acc })
+                corners: .Circle
+            })
+            let name_st = v.style(ui.Style {
+                color: .Some(if lane.muted { pal.text_muted } else { pal.text_primary })
+                font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+
+            v.row_at("lane", lane_ix, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("mute", ui.Box { style: mute_st, w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                    v.on_click(map(SequencerAction.ToggleMute { lane: lane_ix.to_u8() }))
+                    v.describe_label(lane.name)
+                    v.rect("led", ui.Box { style: led_st, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+                    v.text("name", lane.name, name_st)
+                }
+
+                v.row("beats", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    for beat in 0u64..4u64 {
+                        v.row_at("b", beat, ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                            for sub in 0u64..4u64 {
+                                let step = beat * 4u64 + sub
+                                let level = lane.steps[step]
+                                let is_head = model.playing && step == model.current_step.to_u64()
+                                let active = level > 0u8
+                                let accented = level >= 2u8
+                                let dim_scale: f32 = if lane.muted { 0.35 } else { 1.0 }
+
+                                let pad_bg = if accented {
+                                    acc.with_alpha((if pal.dark { 0.80 } else { 0.72 }) * dim_scale)
+                                } else if active {
+                                    acc.with_alpha((if pal.dark { 0.42 } else { 0.34 }) * dim_scale)
+                                } else if is_head {
+                                    pal.accent_cyan.with_alpha(if pal.dark { 0.16 } else { 0.14 })
+                                } else if beat == 0u64 || beat == 2u64 {
+                                    if pal.dark { ui.Color.from_rgb(0x161D2Bu32, 0.86) } else { ui.Color.from_rgb(0xDCE3EFu32, 0.90) }
+                                } else {
+                                    pal.well_bg
+                                }
+                                let pad_hover = if active {
+                                    acc.with_alpha((if pal.dark { 0.90 } else { 0.82 }) * dim_scale)
+                                } else {
+                                    pal.pill_hover
+                                }
+                                let pad_rim = if is_head {
+                                    ui.Color.from_rgb(0xFFFFFFu32, if pal.dark { 0.88 } else { 0.95 })
+                                } else if accented {
+                                    ui.Color.from_rgb(0xFFFFFFu32, if pal.dark { 0.48 } else { 0.36 })
+                                } else if active {
+                                    acc.with_alpha(0.75 * dim_scale)
+                                } else {
+                                    pal.border_subtle
+                                }
+                                let pad_st = v.style(ui.Style {
+                                    bg: .Some(pad_bg)
+                                    hover_bg: .Some(pad_hover)
+                                    border: .Some(pad_rim)
+                                    border_w: if is_head { 1.25 } else { 0.65 }
+                                    corners: .Squircle
+                                    radius: RADIUS_PAD
+                                    glass: if active { .Pill } else { .Flat }
+                                    glass_rim: if active { .Some(studio_pill_rim(theme)) } else { .None }
+                                    pad: ui.Insets.xy(4.0, 4.0)
+                                    animate: true
+                                })
+
+                                v.col_at("p", sub, ui.Box { style: pad_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.on_click(map(SequencerAction.ToggleStep { lane: lane_ix.to_u8(), step: step.to_u8() }))
+                                    v.on_right_click(map(SequencerAction.ToggleAccent { lane: lane_ix.to_u8(), step: step.to_u8() }))
+                                    v.describe_label(lane.name)
+                                    if active {
+                                        let pip_w: f32 = if accented { 14.0 } else { 8.0 }
+                                        let pip_h: f32 = if accented { 4.0 } else { 3.0 }
+                                        let pip_col = if accented {
+                                            ui.Color.from_rgb(0xFFFFFFu32, 0.94 * dim_scale)
+                                        } else {
+                                            acc.with_alpha(0.95 * dim_scale)
+                                        }
+                                        let pip_st = v.style(ui.Style {
+                                            bg: .Some(pip_col)
+                                            corners: .Capsule
+                                        })
+                                        v.rect("pip", ui.Box { style: pip_st, w: .Fixed { pt: pip_w }, h: .Fixed { pt: pip_h } })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
