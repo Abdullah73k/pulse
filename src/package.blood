@@ -5,7 +5,10 @@ Package {
     entry: "pulse.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    // No C symbols of its own: empty `ffi` lets `main` and tests wire local `.Live` layers over dep `extern service`s (`pulse_audio.AudioHost`, `ui.WindowHost`).
+    ffi: .Some { value: Ffi {} }
     deps: [
+        Dep { name: "pulse_audio", source: .Path { path: "../libs/pulse_audio" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
