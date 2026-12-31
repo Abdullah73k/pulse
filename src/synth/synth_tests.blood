@@ -459,10 +459,11 @@ test "codegen: emits runnable pkg/audio Blood code across all 6 engines and step
         assert(code.contains("namespace pulse_export"))
         assert(code.contains("audio.Score.new"))
         assert(code.contains("audio.encode_wav_i24"))
+        assert(code.contains("std.sys.Fs.write(path, wav)?"))
         assert(code.contains(p.preset_name))
         assert(code.contains(k_hits))
         match kind {
-            .Analog => assert(code.contains("AnalogPolySynth") && code.contains(s_degs))
+            .Analog => assert(code.contains("AnalogPolySynth") && code.contains("render_stereo_add") && code.contains(s_degs))
             .Fm => assert(code.contains("glass_fm_pluck") && code.contains(s_degs))
             .Reese => assert(code.contains("sc.reese(") && code.contains(s_degs))
             .Pluck => assert(code.contains("sc.string_plucks(") && code.contains(s_degs))

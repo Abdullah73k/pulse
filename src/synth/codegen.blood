@@ -107,28 +107,12 @@ priv fn fm_algo_expr(p: SynthParams) -> str {
     }
 }
 
-priv fn append_voice_block(mut out: std.bytes.Bytes, p: SynthParams, pat: SequencerPattern, synth_deg: str, synth_vel: str, base_oct: i32) {
+priv fn append_voice_block(mut out: std.bytes.Bytes, p: SynthParams, synth_deg: str, synth_vel: str, base_oct: i32) {
     let bright = param_to_normalized(.CutoffHz, p.cutoff_hz)
     match p.engine {
         .Analog => {
-            let uni = std.f32.floor(clamp_finite(p.unison, 1.0, 8.0, 2.0) + 0.5).to_u8()
-            out.push_str("    let patch = audio.AnalogPatch {\n")
-            out.push_str("        osc1_shape: ${osc_shape_expr(p)}\n")
-            out.push_str("        osc2_detune: ${fmt_code_f32(p.detune)}\n")
-            out.push_str("        sub_level: ${fmt_code_f32(p.sub_level)}\n")
-            out.push_str("        unison: ${uni}u8\n")
-            out.push_str("        lpf_cutoff_hz: ${fmt_code_f32(p.cutoff_hz)}\n")
-            out.push_str("        lpf_res: ${fmt_code_f32(p.resonance)}\n")
-            out.push_str("        lpf_drive: ${fmt_code_f32(p.drive)}\n")
-            out.push_str("        lpf_env_oct: ${fmt_code_f32(p.filter_env)}\n")
-            out.push_str("        amp_attack_ms: ${fmt_code_f32(p.attack_ms)}\n")
-            out.push_str("        amp_decay_ms: ${fmt_code_f32(p.decay_ms)}\n")
-            out.push_str("        amp_sustain: ${fmt_code_f32(p.sustain)}\n")
-            out.push_str("        amp_release_ms: ${fmt_code_f32(p.release_ms)}\n")
-            out.push_str("        drift: ${fmt_code_f32(p.drift)}\n")
-            out.push_str("    }\n")
-            out.push_str("    let synth = audio.AnalogPolySynth.new(patch, 0x5075_6C73u64)\n")
-            out.push_str("    let lead_rack = audio.Rack.glass_fm_pluck().bright(${fmt_code_f32(bright)}).warm(${fmt_code_f32(p.warmth)}).room(${fmt_code_f32(p.reverb_mix)})\n")
+            let lead_rack = "audio.Rack.glass_fm_pluck().bright(${fmt_code_f32(bright)}).warm(${fmt_code_f32(p.warmth)}).room(${fmt_code_f32(p.reverb_mix)})"
+            out.push_str("    let lead_rack = $lead_rack\n")
             out.push_str("    sc.pluck(lead_rack, 1u32, 4u32, \"$synth_deg\", \"$synth_vel\", ${base_oct}i32)\n")
         }
         .Fm => {
@@ -150,9 +134,35 @@ priv fn append_voice_block(mut out: std.bytes.Bytes, p: SynthParams, pat: Sequen
         .Choir => {
             out.push_str("    let choir_chord = audio.Chord.open_studio(key, 1i32, ${base_oct}i32)\n")
             out.push_str("    sc.vocal_chord_ns(0, groove.grid.bars_ns(2u32), choir_chord, audio.Vowel.A, audio.Vowel.O, 0.78, 18.0)\n")
-            let _ = pat
         }
     }
+}
+
+priv fn append_analog_layer(mut out: std.bytes.Bytes, p: SynthParams, base_oct: i32) {
+    let uni = std.f32.floor(clamp_finite(p.unison, 1.0, 8.0, 2.0) + 0.5).to_u8()
+    out.push_str("    let patch = audio.AnalogPatch {\n")
+    out.push_str("        osc1_shape: ${osc_shape_expr(p)}\n")
+    out.push_str("        osc2_detune: ${fmt_code_f32(p.detune)}\n")
+    out.push_str("        sub_level: ${fmt_code_f32(p.sub_level)}\n")
+    out.push_str("        unison: ${uni}u8\n")
+    out.push_str("        lpf_cutoff_hz: ${fmt_code_f32(p.cutoff_hz)}\n")
+    out.push_str("        lpf_res: ${fmt_code_f32(p.resonance)}\n")
+    out.push_str("        lpf_drive: ${fmt_code_f32(p.drive)}\n")
+    out.push_str("        lpf_env_oct: ${fmt_code_f32(p.filter_env)}\n")
+    out.push_str("        amp_attack_ms: ${fmt_code_f32(p.attack_ms)}\n")
+    out.push_str("        amp_decay_ms: ${fmt_code_f32(p.decay_ms)}\n")
+    out.push_str("        amp_sustain: ${fmt_code_f32(p.sustain)}\n")
+    out.push_str("        amp_release_ms: ${fmt_code_f32(p.release_ms)}\n")
+    out.push_str("        drift: ${fmt_code_f32(p.drift)}\n")
+    out.push_str("    }\n")
+    out.push_str("    let synth = audio.AnalogPolySynth.new(patch, 0x5075_6C73u64)\n")
+    out.push_str("    let pad_chord = audio.Chord.open_studio(key, 1i32, ${base_oct}i32)\n")
+    out.push_str("    for ni in 0..pad_chord.count().to_u64() {\n")
+    out.push_str("        synth.note_on_midi(pad_chord.notes[ni].to_f32(), 0.72)\n")
+    out.push_str("    }\n")
+    out.push_str("    let mix_frames = mix.samples.len() / 2\n")
+    out.push_str("    let mix_view = mix.samples.view_of_mut()\n")
+    out.push_str("    synth.render_stereo_add(mut mix_view, mix_frames)\n")
 }
 
 /// Generates clean, self-contained Blood source using `pkg/audio` APIs matching the live
@@ -184,9 +194,12 @@ pub fn generate_blood_code(params: SynthParams, pattern: SequencerPattern) -> st
     out.push_str("    sc.drums(kit, audio.PadRole.Rim, 1u32, 4u32, \"$rim_h\", \"$rim_v\")\n")
     out.push_str("    sc.drums(kit, audio.PadRole.Clap, 1u32, 4u32, \"$clap_h\", \"$clap_v\")\n")
     out.push_str("    sc.drums(kit, audio.PadRole.ClosedHat, 1u32, 4u32, \"$hat_h\", \"$hat_v\")\n\n")
-    append_voice_block(mut out, p, pat, synth_deg, synth_vel, base_oct)
+    append_voice_block(mut out, p, synth_deg, synth_vel, base_oct)
     out.push_str("\n")
     out.push_str("    let mix = sc.bounce_loop(audio.KitBank.empty(), audio.LoopSpec.bars(groove.grid, 4u32, 1u32))\n")
+    if p.engine is .Analog {
+        append_analog_layer(mut out, p, base_oct)
+    }
     if p.chorus_mix > 0.02 {
         out.push_str("    let chorus = audio.EnsembleChorus.new(audio.EnsembleMode.Solina, ${fmt_code_f32(p.chorus_mix)})\n")
         out.push_str("    chorus.process_buffer(mut mix)\n")
@@ -200,7 +213,7 @@ pub fn generate_blood_code(params: SynthParams, pattern: SequencerPattern) -> st
     out.push_str("pub fn export_wav(path: str) needs { std.sys.Fs } fails { audio.Error, std.sys.IoError } {\n")
     out.push_str("    let mix = render_loop()\n")
     out.push_str("    let wav = audio.encode_wav_i24(mix)?\n")
-    out.push_str("    std.sys.Fs.write(path, wav.view_of())?\n")
+    out.push_str("    std.sys.Fs.write(path, wav)?\n")
     out.push_str("}\n")
     out.into_str_lossy()
 }
