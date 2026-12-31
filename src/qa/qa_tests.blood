@@ -40,18 +40,10 @@ priv fn drive_smoother_zero_alloc(mut sm: SpectrumSmoother, hot: [f32; 32], quie
     (after_attack, held_peak, decayed_peak)
 }
 
-test "qa.render: deterministic bounce and 16/24/32-bit WAV encode-decode round-trip" {
-    assert(WavFormat.Pcm16.name() == "pcm16" && WavFormat.Pcm16.bits_per_sample() == 16u16)
-    assert(WavFormat.Pcm24.name() == "pcm24" && WavFormat.Pcm24.bits_per_sample() == 24u16)
-    assert(WavFormat.Float32.name() == "float32" && WavFormat.Float32.bits_per_sample() == 32u16)
-    assert(WavFormat.from_name("16") == .Some(.Pcm16))
-    assert(WavFormat.from_name("PCM24") == .Some(.Pcm24))
-    assert(WavFormat.from_name("f32") == .Some(.Float32))
-    assert(WavFormat.from_name("mp3") is .None)
-
+test "qa.render: deterministic bounce is bit-identical" {
     let entry = preset_at(0)
     let pat = pattern_at(0)
-    pat.bpm = 160.0
+    pat.bpm = 200.0
 
     // Determinism: identical inputs + seed yield bit-identical mastered buffers.
     let buf_a = render_groove_buffer(entry.params, pat, 1, DEFAULT_MASTER_LUFS, DEFAULT_RENDER_SEED)
@@ -60,6 +52,23 @@ test "qa.render: deterministic bounce and 16/24/32-bit WAV encode-decode round-t
     assert(buf_a.frames() == pat.bar_frames())
     assert(buf_a.frames() == buf_b.frames())
     assert(max_sample_diff(buf_a, buf_b) == 0.0)
+}
+
+test "qa.render: raw bounce and 16/24/32-bit WAV encode-decode round-trip" {
+    assert(WavFormat.Pcm16.name() == "pcm16" && WavFormat.Pcm16.bits_per_sample() == 16u16)
+    assert(WavFormat.Pcm24.name() == "pcm24" && WavFormat.Pcm24.bits_per_sample() == 24u16)
+    assert(WavFormat.Float32.name() == "float32" && WavFormat.Float32.bits_per_sample() == 32u16)
+    assert(WavFormat.from_name("16") == .Some(.Pcm16))
+    assert(WavFormat.from_name("PCM24") == .Some(.Pcm24))
+    assert(WavFormat.from_name("f32") == .Some(.Float32))
+    assert(WavFormat.from_name("mp3") is .None)
+
+    let entry = preset_at(1)
+    let pat = pattern_at(0)
+    pat.bpm = 200.0
+
+    let buf_a = render_groove_buffer(entry.params, pat, 1, DEFAULT_MASTER_LUFS, DEFAULT_RENDER_SEED)
+    assert(buf_a.sample_rate == audio.SR && buf_a.frames() == pat.bar_frames())
 
     let raw = render_raw_groove_buffer(entry.params, pat, 1, DEFAULT_RENDER_SEED)
     assert(raw.frames() == pat.bar_frames())
@@ -78,16 +87,18 @@ test "qa.render: deterministic bounce and 16/24/32-bit WAV encode-decode round-t
     }
 }
 
-test "qa.render: preset preview and MemFs write_wav_file" {
-    let entry = preset_at(0)
+test "qa.render: preset preview renders named preset and rejects unknown" {
     let default_pat = pattern_at(0)
     let preview = render_preset_preview("Crimson Moon", 1) ?? { assert(false); return }
     assert(preview.frames() == default_pat.bar_frames())
     assert(render_preset_preview("Unknown Preset Name", 1) is .None)
+}
 
+test "qa.render: MemFs write_wav_file writes decodable 24-bit WAV" {
     // Pure in-memory file export via std.sys.MemFs (zero disk I/O, zero .Live provider).
+    let entry = preset_at(0)
     let fast_pat = pattern_at(0)
-    fast_pat.bpm = 160.0
+    fast_pat.bpm = 200.0
     provide { std.sys.MemFs } {
         let written = write_wav_file("crimson.wav", entry.params, fast_pat, 1, .Pcm24, DEFAULT_MASTER_LUFS)?
         let disk = std.sys.Fs.read("crimson.wav")?
@@ -138,10 +149,13 @@ priv fn assert_preset_passes_critic(preset_name: str) {
     assert(table.contains("Critic"))
 }
 
-test "qa.critic: analog curated presets pass silent-critic QA with JSON and summary table" {
+test "qa.critic: Crimson Moon passes silent-critic QA with JSON and summary table" {
     assert_preset_passes_critic("Crimson Moon")
-    assert_preset_passes_critic("Juno Velvet")
     assert(audio_qa_report_from_json("{invalid") is .None)
+}
+
+test "qa.critic: Juno Velvet passes silent-critic QA" {
+    assert_preset_passes_critic("Juno Velvet")
 }
 
 test "qa.critic: FM and Reese curated presets pass silent-critic QA" {

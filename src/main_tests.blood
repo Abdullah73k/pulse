@@ -41,10 +41,14 @@ test "main dispatches version, help, motion trace, qa, export-blood, update-chec
         let trace_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
         assert(trace_out.contains("\"frames\"") && trace_out.contains("Crimson Moon"))
 
-        // qa --json
+        // qa --preset "FM Crystal Bell" --bars 1 --json
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("qa")
+        std.sys.Env.Test.push_arg("--preset")
+        std.sys.Env.Test.push_arg("FM Crystal Bell")
+        std.sys.Env.Test.push_arg("--bars")
+        std.sys.Env.Test.push_arg("1")
         std.sys.Env.Test.push_arg("--json")
         assert(main() == 0u8)
         let qa_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
