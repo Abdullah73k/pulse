@@ -1,0 +1,328 @@
+/// Hardened local Unix-domain control socket server with zero-polling wakeup pipe.
+/// Enforces atomic `0o600` socket permissions, stale-socket recovery without hijacking live
+/// instances, and `getpeereid`-backed same-UID peer authorization.
+namespace pulse
+
+priv const CONTROL_LISTEN_BACKLOG: i32 = 16
+priv const CONTROL_SOCKET_MODE: u32 = 0o600
+priv const CONTROL_DIR_MODE: u32 = 0o700
+priv const CONTROL_MAX_DRAIN_BATCH: u64 = 16
+
+/// Linear Unix-domain control server handle. Must be closed via `control_server_close` to
+/// close all descriptors and unlink the socket path cleanly.
+pub linear struct ControlServer {
+    priv path: str
+    priv listener: std.os.Fd
+    priv wake_rx: std.os.Fd
+    priv wake_tx: std.os.Fd
+    priv expected_uid: Option<u32>
+}
+
+/// Resolve the default Pulse control socket path: `$PULSE_SOCKET`, then `$PULSE_CONTROL_SOCK`,
+/// then `$HOME/.pulse/control.sock` (or `control-dev.sock` when `dev` is true).
+priv fn control_default_socket_path(dev: bool) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PULSE_SOCKET") is .Some(explicit) {
+        if !explicit.is_empty() {
+            return explicit
+        }
+    }
+    if std.sys.Env.var("PULSE_CONTROL_SOCK") is .Some(legacy) {
+        if !legacy.is_empty() {
+            return legacy
+        }
+    }
+    let name = if dev { "control-dev.sock" } else { "control.sock" }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if home.is_empty() {
+                "/tmp/pulse-$name"
+            } else {
+                "$home/.pulse/$name"
+            }
+        }
+        .None => "/tmp/pulse-$name",
+    }
+}
+
+priv fn control_parent_dir(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0 { return .None }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return .Some("/")
+            }
+            return .Some(path[0..i].clone())
+        }
+    }
+    .None
+}
+
+priv fn control_ensure_parent_dir(path: str) -> Result<(), ControlError> needs { std.sys.Fs } {
+    let dir = match control_parent_dir(path) {
+        .Some(d) => d,
+        .None => return .Ok(()),
+    }
+    if dir == "/" || dir == "." {
+        return .Ok(())
+    }
+    match try std.sys.Fs.stat(dir) {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Dir {
+                return .Ok(())
+            }
+            return .Err(ControlError.IoFailed { detail: "socket parent path is not a directory: $dir" })
+        }
+        .Err(_) => ()
+    }
+    match try std.sys.Fs.create_dir_mode(dir, CONTROL_DIR_MODE) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => {
+            match try std.sys.Fs.make_dir_all(dir) {
+                .Ok(_) => .Ok(()),
+                .Err(_) => .Err(ControlError.IoFailed { detail: "failed to create socket directory: $dir" }),
+            }
+        }
+    }
+}
+
+/// Probe an existing path before binding: refuse to unlink a live server or non-socket file,
+/// and remove a confirmed stale socket cleanly.
+priv fn control_prepare_socket_path(path: str) -> Result<(), ControlError> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if path.is_empty() {
+        return .Err(ControlError.IoFailed { detail: "control socket path cannot be empty" })
+    }
+    match control_ensure_parent_dir(path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(info) => info,
+        .Err(_) => return .Ok(()),
+    }
+    if !(st.kind is std.sys.FileKind.Other) {
+        return .Err(ControlError.IoFailed { detail: "refusing to overwrite non-socket file: $path" })
+    }
+    match try std.sys.Unix.connect(path) {
+        .Ok(probe) => {
+            std.sys.Net.close_quiet(move probe)
+            return .Err(ControlError.IoFailed { detail: "control socket already served by a live instance: $path" })
+        }
+        .Err(_) => ()
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(ControlError.IoFailed { detail: "failed to remove stale control socket: $path" }),
+    }
+}
+
+/// Pure peer UID policy check (tested directly for both match and mismatch cases).
+priv fn control_peer_uid_allowed(peer_uid: u32, expected_uid: Option<u32>) -> bool {
+    match expected_uid {
+        .Some(want) => peer_uid == want,
+        .None => false,
+    }
+}
+
+priv fn control_verify_peer_uid(
+    cfd: std.os.Fd,
+    expected_uid: Option<u32>,
+) -> Result<u32, ControlError> needs { std.sys.Unix } {
+    let peer = match try std.sys.Unix.peer(cfd) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(ControlError.PeerRejected { detail: "unable to query peer credentials" }),
+    }
+    let uid = peer.uid()
+    if !control_peer_uid_allowed(uid, expected_uid) {
+        return .Err(ControlError.PeerRejected { detail: "peer UID $uid does not match server EUID" })
+    }
+    .Ok(uid)
+}
+
+priv fn control_unlink_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Bind a hardened `0o600` Unix-domain control socket with a non-blocking listener and wake pipe.
+priv fn control_server_open(
+    path: str,
+) -> Result<ControlServer, ControlError> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    match control_prepare_socket_path(path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let listener = match try std.sys.Unix.listen_with_mode(path, CONTROL_LISTEN_BACKLOG, CONTROL_SOCKET_MODE) {
+        .Ok(fd) => move fd,
+        .Err(_) => return .Err(ControlError.IoFailed { detail: "failed to bind Unix socket: $path" }),
+    }
+    match try std.sys.Net.set_nonblocking(listener, true) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = control_unlink_best_effort(path)
+            return .Err(ControlError.IoFailed { detail: "failed to mark listener non-blocking" })
+        }
+    }
+    let wake_pair = match try std.sys.Unix.pair_nonblocking() {
+        .Ok(pair) => move pair,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = control_unlink_best_effort(path)
+            return .Err(ControlError.IoFailed { detail: "failed to create wakeup socketpair" })
+        }
+    }
+    let (wake_rx, wake_tx) = move wake_pair
+    let expected_uid = std.os.current_euid()
+    .Ok(ControlServer {
+        path: path.clone(),
+        listener: move listener,
+        wake_rx: move wake_rx,
+        wake_tx: move wake_tx,
+        expected_uid,
+    })
+}
+
+/// Raw fd of the wakeup read end — register with `ui.app.Shell.fd(fd, Msg.ControlWake)` for zero-polling wake.
+priv fn control_server_wake_fd(srv: ControlServer) -> i32 {
+    srv.wake_rx.borrow().raw_fd()
+}
+
+/// Raw fd of the non-blocking Unix listener — can also be watched directly by `ui.app.Shell.fd`.
+priv fn control_server_listener_fd(srv: ControlServer) -> i32 {
+    srv.listener.borrow().raw_fd()
+}
+
+priv fn control_server_path(srv: ControlServer) -> str {
+    srv.path.clone()
+}
+
+/// Write a single non-blocking wake byte to notify the UI loop immediately.
+priv fn control_server_signal_wake(srv: ControlServer) -> bool needs { std.sys.Net } {
+    let ping: [u8; 1] = [1u8]
+    match try std.sys.Net.send(srv.wake_tx, ping) {
+        .Ok(_) => true,
+        .Err(err) => err.kind is std.sys.IoKind.WouldBlock,
+    }
+}
+
+/// Drain all pending wake bytes from the non-blocking wakeup pipe.
+priv fn control_server_drain_wake(srv: ControlServer) -> u64 needs { std.sys.Net } {
+    let drained: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        match try std.sys.Net.recv_upto(srv.wake_rx, mut buf, 64) {
+            .Ok(n) => {
+                if n == 0 { break }
+                drained += n
+            }
+            .Err(_) => break,
+        }
+    }
+    drained
+}
+
+/// Accept and handle at most one pending client request without blocking when idle.
+/// Silences empty connect-and-close liveness probes transparently before returning `.Ok(false)`.
+priv fn control_server_try_serve_one(
+    srv: ControlServer,
+    timeout_ms: u64,
+    handler: |ControlRequest| -> ControlReply,
+) -> Result<bool, ControlError> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..CONTROL_MAX_DRAIN_BATCH {
+        let cfd = match try std.sys.Net.accept_nonblocking(srv.listener) {
+            .Ok(fd) => move fd,
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    return .Ok(false)
+                }
+                return .Err(ControlError.IoFailed { detail: "accept failed on control socket" })
+            }
+        }
+        defer std.sys.Net.close_quiet(move cfd)
+
+        match try std.sys.Net.set_nonblocking(cfd, true) {
+            .Ok(_) => (),
+            .Err(_) => return .Err(ControlError.IoFailed { detail: "failed to set client socket non-blocking" }),
+        }
+        match control_verify_peer_uid(cfd, srv.expected_uid) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+
+        let deadline = control_deadline_ns(timeout_ms)
+        let frame = match control_read_framed_line(cfd, CONTROL_MAX_REQUEST_BYTES, srv.path, deadline) {
+            .Ok(bytes) => bytes,
+            .Err(ControlError.EmptyProbe) => continue,
+            .Err(e) => {
+                let reply = match e {
+                    ControlError.FrameTooLarge { bytes, limit } =>
+                        control_reply_fail("request frame too large ($bytes > $limit bytes)"),
+                    ControlError.MalformedFrame { detail } =>
+                        control_reply_fail("malformed request frame: $detail"),
+                    ControlError.TimedOut { .. } =>
+                        control_reply_fail("request timed out"),
+                    _ => control_reply_fail("control read error"),
+                }
+                if control_encode_reply_frame(reply) is .Ok(out) {
+                    let _ = control_write_all_bytes(cfd, out.view_of(), srv.path, deadline)
+                }
+                return .Err(e)
+            }
+        }
+
+        let reply = match control_decode_request_frame(frame.view_of()) {
+            .Ok(req) => handler(req),
+            .Err(ControlError.InvalidJson { detail }) => control_reply_fail("invalid JSON: $detail"),
+            .Err(ControlError.MalformedFrame { detail }) => control_reply_fail("malformed frame: $detail"),
+            .Err(ControlError.FrameTooLarge { bytes, limit }) =>
+                control_reply_fail("request frame too large ($bytes > $limit bytes)"),
+            .Err(_) => control_reply_fail("request decode failed"),
+        }
+
+        let out_bytes = match control_encode_reply_frame(reply) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        match control_write_all_bytes(cfd, out_bytes.view_of(), srv.path, deadline) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        let _ = control_shutdown_write_best_effort(cfd)
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Drain up to `max_requests` (capped at `CONTROL_MAX_DRAIN_BATCH`) queued connections on one UI turn.
+priv fn control_server_serve_pending(
+    srv: ControlServer,
+    max_requests: u64,
+    timeout_ms: u64,
+    handler: |ControlRequest| -> ControlReply,
+) -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let cap = if max_requests > CONTROL_MAX_DRAIN_BATCH { CONTROL_MAX_DRAIN_BATCH } else { max_requests }
+    let served: u64 = 0
+    for _ in 0..cap {
+        match control_server_try_serve_one(srv, timeout_ms, handler) {
+            .Ok(true) => served += 1,
+            .Ok(false) => break,
+            .Err(_) => (),
+        }
+    }
+    served
+}
+
+/// Close listener and wakeup descriptors and unlink the socket file cleanly.
+priv fn control_server_close(move srv: ControlServer) needs { std.sys.Net, std.sys.Fs } {
+    let ControlServer { path, listener, wake_rx, wake_tx, expected_uid: _ } = move srv
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Net.close_quiet(move wake_rx)
+    std.sys.Net.close_quiet(move wake_tx)
+    let _ = control_unlink_best_effort(path)
+}

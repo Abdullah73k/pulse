@@ -1,0 +1,69 @@
+/// Unix-domain control socket client used by `pulse ctl` and `pulse mcp` to drive a live Pulse app.
+namespace pulse
+
+priv const CONTROL_DEFAULT_TIMEOUT_MS: u64 = 5000
+
+priv fn control_is_not_running_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.NotFound => true,
+        std.sys.IoKind.Other { code } => code == 61 || code == 111 || code == 2,
+        _ => false,
+    }
+}
+
+/// Return true if a live Pulse control server is currently accepting connections at `socket_path`.
+priv fn control_is_running(socket_path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    if socket_path.is_empty() { return false }
+    match try std.sys.Unix.connect(socket_path) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Send one typed `ControlRequest` to a live Pulse server and decode its structured `ControlReply`.
+/// Returns `ControlError.NotRunning` cleanly when no instance is listening at `socket_path`.
+priv fn control_send_command(
+    socket_path: str,
+    req: ControlRequest,
+    timeout_ms: u64,
+) -> Result<ControlReply, ControlError> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if socket_path.is_empty() {
+        return .Err(ControlError.NotRunning { path: socket_path.clone() })
+    }
+    let frame = match control_encode_request_frame(req) {
+        .Ok(bytes) => bytes,
+        .Err(e) => return .Err(e),
+    }
+    let fd = match try std.sys.Unix.connect(socket_path) {
+        .Ok(sock) => move sock,
+        .Err(err) => {
+            if control_is_not_running_io(err) {
+                return .Err(ControlError.NotRunning { path: socket_path.clone() })
+            }
+            return .Err(ControlError.IoFailed { detail: "failed to connect to control socket: $socket_path" })
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(ControlError.IoFailed { detail: "failed to mark client socket non-blocking" }),
+    }
+
+    let eff_timeout = if timeout_ms == 0 { CONTROL_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline = control_deadline_ns(eff_timeout)
+    match control_write_all_bytes(fd, frame.view_of(), socket_path, deadline) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let _ = control_shutdown_write_best_effort(fd)
+
+    let reply_frame = match control_read_framed_line(fd, CONTROL_MAX_REPLY_BYTES, socket_path, deadline) {
+        .Ok(bytes) => bytes,
+        .Err(e) => return .Err(e),
+    }
+    control_decode_reply_frame(reply_frame.view_of())
+}
