@@ -1,0 +1,179 @@
+namespace pulse
+
+test "MCP catalog registers all 17 Pulse studio tools with valid schemas" {
+    let cat = match mcp_build_catalog() {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(cat.tools().len() == MCP_TOOL_COUNT)
+}
+
+test "MCP stdio server handles full JSON-RPC lifecycle and offline studio tools" {
+    let reqs = std.bytes.Bytes.new()
+    reqs.push_str(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-agent","version":"1.0"}}}"#
+    )
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pulse_list_presets","arguments":{}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pulse_load_preset","arguments":{"name":"Juno Velvet"}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pulse_set_param","arguments":{"name":"cutoff_hz","value":2600}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pulse_get_param","arguments":{"name":"cutoff_hz"}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"pulse_list_params","arguments":{}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pulse_note_on","arguments":{"midi":60,"velocity":0.9}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"pulse_note_off","arguments":{"midi":60}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"pulse_set_step","arguments":{"lane":"kick","step":0,"active":true,"velocity":0.95}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pulse_set_transport","arguments":{"playing":true,"bpm":124,"swing":55}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"pulse_qa","arguments":{"bars":2}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"pulse_render_wav","arguments":{"path":"/mcp-out.wav","bars":1,"format":"pcm16"}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"pulse_export_blood","arguments":{}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"pulse_logs","arguments":{"limit":10}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"pulse_inspect","arguments":{}}}"#)
+    reqs.push_str("\n")
+    reqs.push_str(r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"pulse_status","arguments":{}}}"#)
+    reqs.push_str("\n")
+    let stdin_payload = (try reqs.into_str()).ok() ?? ""
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_payload)
+            let rc = run_mcp_stdio(McpInvocation { socket: .Some("/tmp/pulse-mcp-nonexistent.sock") })
+            assert(rc == 0)
+
+            let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+            assert(out.contains("\"serverInfo\":{\"name\":\"pulse\""))
+            assert(out.contains("pulse_set_param") && out.contains("pulse_qa") && out.contains("pulse_export_blood"))
+            assert(out.contains("Crimson Moon") && out.contains("Juno Velvet"))
+            assert(out.contains("2600"))
+            assert(out.contains("passed\\\":true"))
+            assert(out.contains("/mcp-out.wav"))
+            assert(out.contains("audio."))
+            assert(out.contains("Pulse GUI is not running"))
+
+            // Verify WAV file actually rendered into MemFs.
+            let wav = match try std.sys.Fs.read("/mcp-out.wav") {
+                .Ok(b) => b,
+                .Err(_) => {
+                    assert(false)
+                    return
+                }
+            }
+            assert(wav.len() > 44)
+        }
+    }
+}
+
+test "MCP stdio server forwards live GUI calls over Unix ControlServer with source mcp" {
+    provide { std.sys.Host } {
+        let dir = match try std.test.TempDir.new_in("/tmp", "pmcp-") {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        defer dir.close_quiet()
+
+        let sock = match try dir.join("live.sock") {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+
+        let srv = match control_server_open(sock) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        defer control_server_close(move srv)
+
+        let reqs = std.bytes.Bytes.new()
+        reqs.push_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"live-agent","version":"1.0"}}}"#
+        )
+        reqs.push_str("\n")
+        reqs.push_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        reqs.push_str("\n")
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pulse_set_param","arguments":{"name":"cutoff_hz","value":3100}}}"#)
+        reqs.push_str("\n")
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pulse_inspect","arguments":{}}}"#)
+        reqs.push_str("\n")
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pulse_set_step","arguments":{"lane":"synth","step":2,"active":true,"note":67,"velocity":0.9}}}"#)
+        reqs.push_str("\n")
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pulse_screenshot","arguments":{"path":"/tmp/mcp-shot.png"}}}"#)
+        reqs.push_str("\n")
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pulse_quit","arguments":{}}}"#)
+        reqs.push_str("\n")
+        let stdin_payload = (try reqs.into_str()).ok() ?? ""
+
+        let (rc_mcp, out_mcp) = provide { std.tasks.PoolTasks } {
+            scope {
+                let sock_c = sock.clone()
+                let payload_c = stdin_payload.clone()
+                let mcp_task = fork {
+                    provide { std.sys.Unix.Live, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+                        std.sys.Stdio.Capture.feed_text(payload_c)
+                        let rc = run_mcp_stdio(McpInvocation { socket: .Some(sock_c.clone()) })
+                        let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+                        (rc, out)
+                    }
+                }
+
+                let served: u64 = 0
+                let deadline = control_deadline_ns(4000)
+                while served < 5 && std.sys.Clock.now() < deadline {
+                    served += control_server_serve_pending(srv, 8, 1000, |req: ControlRequest| -> ControlReply {
+                        match req.cmd {
+                            ControlCmd.SetParam { name, value, source } =>
+                                control_reply_ok("{\"live\":true,\"name\":\"$name\",\"value\":$value,\"source\":\"$source\"}"),
+                            ControlCmd.Inspect =>
+                                control_reply_ok("{\"live\":true,\"layout_warnings\":0,\"knobs\":8}"),
+                            ControlCmd.SetStep { lane, step, active, .. } =>
+                                control_reply_ok("{\"live\":true,\"lane\":\"$lane\",\"step\":$step,\"active\":$active}"),
+                            ControlCmd.Screenshot { path } =>
+                                control_reply_ok("{\"live\":true,\"path\":\"$path\"}"),
+                            ControlCmd.Quit =>
+                                control_reply_ok("{\"live\":true,\"quitting\":true}"),
+                            _ => control_reply_fail("unexpected live command"),
+                        }
+                    })
+                    if served < 5 {
+                        std.tasks.fiber_yield()
+                    }
+                }
+                assert(served == 5)
+                std.tasks.Task.join_ok(move mcp_task)
+            }
+        }
+
+        assert(rc_mcp == 0)
+        assert(out_mcp.contains("source\\\":\\\"mcp\\\""))
+        assert(out_mcp.contains("layout_warnings\\\":0"))
+        assert(out_mcp.contains("lane\\\":\\\"synth\\\""))
+        assert(out_mcp.contains("/tmp/mcp-shot.png"))
+        assert(out_mcp.contains("quitting\\\":true"))
+    }
+}

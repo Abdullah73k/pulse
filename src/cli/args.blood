@@ -1,0 +1,696 @@
+/// Pure, typed CLI argument parser for Pulse (`gui`, `ctl`, `render`, `qa`, `export-blood`,
+/// `mcp`, `update-check`, `--version`, `--help`).
+namespace pulse
+
+priv const CLI_VERSION_STR: str = "0.1.0"
+
+/// GUI / headless launch options parsed from top-level flags.
+@derive(Eq, Show)
+pub struct GuiLaunch {
+    pub demo: bool = false
+    pub headless_render: Option<str> = .None
+    pub headless_daemon: bool = false
+    pub socket: Option<str> = .None
+    pub motion_trace: bool = false
+    pub no_onboarding: bool = false
+    pub frames: u32 = 3
+}
+
+/// Typed `pulse ctl` live-control invocation.
+@derive(Eq, Show)
+pub struct CtlInvocation {
+    pub socket: Option<str> = .None
+    pub timeout_ms: u64 = 5000
+    pub cmd: ControlCmd
+}
+
+/// Typed `pulse render` offline deterministic WAV render invocation.
+@derive(Eq, Show)
+pub struct RenderInvocation {
+    pub path: str
+    pub preset: Option<str> = .None
+    pub bars: u32 = 2
+    pub format: WavFormat = WavFormat.Pcm24
+    pub bpm: Option<f32> = .None
+}
+
+/// Typed `pulse qa` offline silent-critic audio QA invocation.
+@derive(Eq, Show)
+pub struct QaInvocation {
+    pub preset: Option<str> = .None
+    pub bars: u32 = 2
+    pub as_json: bool = false
+}
+
+/// Typed `pulse export-blood` codegen invocation.
+@derive(Eq, Show)
+pub struct ExportBloodInvocation {
+    pub preset: Option<str> = .None
+}
+
+/// Typed `pulse mcp` stdio server invocation.
+@derive(Eq, Show)
+pub struct McpInvocation {
+    pub socket: Option<str> = .None
+}
+
+/// Typed `pulse update-check` release protocol invocation.
+@derive(Eq, Show)
+pub struct UpdateCheckInvocation {
+    pub as_json: bool = false
+    pub allow_prerelease: bool = false
+    pub release_json: Option<str> = .None
+}
+
+/// Top-level parsed Pulse CLI command.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Gui { launch: GuiLaunch },
+    Ctl { spec: CtlInvocation },
+    Render { spec: RenderInvocation },
+    Qa { spec: QaInvocation },
+    ExportBlood { spec: ExportBloodInvocation },
+    Mcp { spec: McpInvocation },
+    UpdateCheck { spec: UpdateCheckInvocation },
+    Version,
+    Help,
+}
+
+/// Actionable CLI argument parse failure (mapped to exit code `2`).
+@derive(Eq, Show)
+pub struct CliParseFailure {
+    pub message: str
+}
+
+priv fn cli_version_text() -> str {
+    "pulse $CLI_VERSION_STR"
+}
+
+priv fn cli_usage_text() -> str {
+    "pulse $CLI_VERSION_STR — Liquid Glass desktop synthesizer\n\nUsage:\n  pulse [--demo] [--headless-render <png>] [--headless-daemon] [--socket <path>] [--motion-trace] [--no-onboarding]\n  pulse ctl [--socket <path>] <status|inspect|screenshot|params|get|set|presets|preset|note-on|note-off|panic|step|transport|qa|render|export-blood|logs|quit> [args...]\n  pulse render <out.wav> [--preset <name>] [--bars N] [--format pcm16|pcm24|f32] [--bpm N]\n  pulse qa [--preset <name>] [--bars N] [--json]\n  pulse export-blood [--preset <name>]\n  pulse mcp [--socket <path>]\n  pulse update-check [--json] [--allow-prerelease]\n  pulse --version | --help\n"
+}
+
+priv fn cli_fail(msg: str) -> CliParseFailure {
+    CliParseFailure { message: msg.clone() }
+}
+
+priv fn parse_u8_arg(raw: str, label: str, max_val: u8) -> Result<u8, CliParseFailure> {
+    let parsed: Option<u8> = try std.num.parse_u8(raw)
+    match parsed {
+        .Some(v) => {
+            if v > max_val {
+                return .Err(cli_fail("$label out of range (0..=$max_val): '$raw'"))
+            }
+            .Ok(v)
+        }
+        .None => .Err(cli_fail("invalid $label '$raw' (expected integer 0..=$max_val)")),
+    }
+}
+
+priv fn parse_u32_range(raw: str, label: str, min_val: u32, max_val: u32) -> Result<u32, CliParseFailure> {
+    let parsed: Option<u32> = try std.num.parse_u32(raw)
+    match parsed {
+        .Some(v) => {
+            if v < min_val || v > max_val {
+                return .Err(cli_fail("$label out of range ($min_val..=$max_val): '$raw'"))
+            }
+            .Ok(v)
+        }
+        .None => .Err(cli_fail("invalid $label '$raw' (expected integer $min_val..=$max_val)")),
+    }
+}
+
+priv fn parse_u64_positive(raw: str, label: str) -> Result<u64, CliParseFailure> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(v) => {
+            if v == 0 {
+                return .Err(cli_fail("$label must be greater than 0"))
+            }
+            .Ok(v)
+        }
+        .None => .Err(cli_fail("invalid $label '$raw'")),
+    }
+}
+
+priv fn parse_f32_arg(raw: str, label: str) -> Result<f32, CliParseFailure> {
+    match try std.num.parse_f32(raw) {
+        .Ok(v) => {
+            if v != v {
+                return .Err(cli_fail("invalid $label '$raw' (NaN not allowed)"))
+            }
+            .Ok(v)
+        }
+        .Err(_) => .Err(cli_fail("invalid $label '$raw' (expected number)")),
+    }
+}
+
+priv fn parse_f64_arg(raw: str, label: str) -> Result<f64, CliParseFailure> {
+    match try std.num.parse_f64(raw) {
+        .Ok(v) => {
+            if v != v {
+                return .Err(cli_fail("invalid $label '$raw' (NaN not allowed)"))
+            }
+            .Ok(v)
+        }
+        .Err(_) => .Err(cli_fail("invalid $label '$raw' (expected number)")),
+    }
+}
+
+priv fn parse_on_off(raw: str) -> Result<bool, CliParseFailure> {
+    if raw == "on" || raw == "true" || raw == "1" {
+        return .Ok(true)
+    }
+    if raw == "off" || raw == "false" || raw == "0" {
+        return .Ok(false)
+    }
+    .Err(cli_fail("expected 'on' or 'off', got '$raw'"))
+}
+
+priv fn normalize_step_lane(raw: str) -> Option<str> {
+    if raw == "synth" || raw == "melody" || raw == "lead" {
+        return .Some("synth")
+    }
+    match DrumLane.from_name(raw) {
+        .Some(lane) => .Some(lane.name()),
+        .None => .None,
+    }
+}
+
+priv fn next_arg(args: [str], mut idx: u64, flag: str) -> Result<str, CliParseFailure> {
+    if idx + 1 >= args.len() {
+        return .Err(cli_fail("flag '$flag' requires a value"))
+    }
+    idx += 1
+    .Ok(args[idx].clone())
+}
+
+priv fn parse_gui_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let launch = GuiLaunch {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--demo" {
+            launch.demo = true
+        } else if a == "--headless-daemon" {
+            launch.headless_daemon = true
+        } else if a == "--motion-trace" {
+            launch.motion_trace = true
+        } else if a == "--no-onboarding" {
+            launch.no_onboarding = true
+        } else if a == "--headless-render" {
+            let p = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            launch.headless_render = .Some(p)
+        } else if a == "--socket" {
+            let s = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            launch.socket = .Some(s)
+        } else if a == "--frames" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let n = match parse_u32_range(raw, "frames", 1, 600) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            launch.frames = n
+        } else if a == "--version" || a == "-V" {
+            return .Ok(CliCommand.Version)
+        } else if a == "--help" || a == "-h" {
+            return .Ok(CliCommand.Help)
+        } else {
+            return .Err(cli_fail("unknown argument '$a' (try --help)"))
+        }
+        i += 1
+    }
+    .Ok(CliCommand.Gui { launch })
+}
+
+priv fn parse_ctl_transport(args: [str], start: u64) -> Result<ControlCmd, CliParseFailure> {
+    let playing: Option<bool> = .None
+    let bpm: Option<f32> = .None
+    let swing: Option<f32> = .None
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--play" {
+            if playing == .Some(false) {
+                return .Err(cli_fail("cannot pass both --play and --stop"))
+            }
+            playing = .Some(true)
+        } else if a == "--stop" {
+            if playing == .Some(true) {
+                return .Err(cli_fail("cannot pass both --play and --stop"))
+            }
+            playing = .Some(false)
+        } else if a == "--bpm" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let v = match parse_f32_arg(raw, "bpm") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            if v < SEQ_MIN_BPM || v > SEQ_MAX_BPM {
+                return .Err(cli_fail("bpm out of range (60..=200): $v"))
+            }
+            bpm = .Some(v)
+        } else if a == "--swing" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let v = match parse_f32_arg(raw, "swing") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            if v < SEQ_MIN_SWING || v > SEQ_MAX_SWING {
+                return .Err(cli_fail("swing out of range (50..=72): $v"))
+            }
+            swing = .Some(v)
+        } else {
+            return .Err(cli_fail("unknown transport flag '$a'"))
+        }
+        i += 1
+    }
+    if playing is .None && bpm is .None && swing is .None {
+        return .Err(cli_fail("ctl transport requires at least one of --play, --stop, --bpm, or --swing"))
+    }
+    .Ok(ControlCmd.SetTransport { playing, bpm, swing })
+}
+
+priv fn parse_ctl_step(args: [str], start: u64) -> Result<ControlCmd, CliParseFailure> {
+    if start + 2 >= args.len() {
+        return .Err(cli_fail("ctl step requires <lane> <0..15> <on|off> [note] [vel]"))
+    }
+    let lane = match normalize_step_lane(args[start]) {
+        .Some(l) => l,
+        .None => return .Err(cli_fail("unknown step lane '${args[start]}' (expected kick, rim, clap, hat, or synth)")),
+    }
+    let step = match parse_u8_arg(args[start + 1], "step", 15u8) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let active = match parse_on_off(args[start + 2]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let note: Option<u8> = .None
+    let velocity: f32 = 0.85
+    if start + 3 < args.len() {
+        let n = match parse_u8_arg(args[start + 3], "note", 127u8) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        note = .Some(n)
+    }
+    if start + 4 < args.len() {
+        let vel = match parse_f32_arg(args[start + 4], "velocity") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if vel < 0.0 || vel > 1.0 {
+            return .Err(cli_fail("velocity out of range (0.0..=1.0): $vel"))
+        }
+        velocity = vel
+    }
+    if start + 5 < args.len() {
+        return .Err(cli_fail("unexpected extra argument '${args[start + 5]}' for ctl step"))
+    }
+    .Ok(ControlCmd.SetStep { lane, step, active, note, velocity })
+}
+
+priv fn parse_ctl_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let socket: Option<str> = .None
+    let timeout_ms: u64 = 5000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--socket" {
+            let s = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            socket = .Some(s)
+        } else if a == "--timeout-ms" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let ms = match parse_u64_positive(raw, "timeout-ms") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            timeout_ms = ms
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i >= args.len() {
+        return .Err(cli_fail("pulse ctl requires a subcommand (try --help)"))
+    }
+    let sub = args[i]
+    let rest = i + 1
+    let cmd = if sub == "status" {
+        if rest < args.len() { return .Err(cli_fail("ctl status takes no arguments")) }
+        ControlCmd.Status
+    } else if sub == "inspect" {
+        if rest < args.len() { return .Err(cli_fail("ctl inspect takes no arguments")) }
+        ControlCmd.Inspect
+    } else if sub == "screenshot" {
+        if rest + 1 != args.len() { return .Err(cli_fail("ctl screenshot requires <path>")) }
+        ControlCmd.Screenshot { path: args[rest].clone() }
+    } else if sub == "params" {
+        if rest < args.len() { return .Err(cli_fail("ctl params takes no arguments")) }
+        ControlCmd.ListParams
+    } else if sub == "get" {
+        if rest + 1 != args.len() { return .Err(cli_fail("ctl get requires <name>")) }
+        ControlCmd.GetParam { name: args[rest].clone() }
+    } else if sub == "set" {
+        if rest + 2 != args.len() { return .Err(cli_fail("ctl set requires <name> <value>")) }
+        let val = match parse_f64_arg(args[rest + 1], "value") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        ControlCmd.SetParam { name: args[rest].clone(), value: val, source: "cli" }
+    } else if sub == "presets" {
+        if rest < args.len() { return .Err(cli_fail("ctl presets takes no arguments")) }
+        ControlCmd.ListPresets
+    } else if sub == "preset" {
+        if rest + 1 != args.len() { return .Err(cli_fail("ctl preset requires <name>")) }
+        ControlCmd.LoadPreset { name: args[rest].clone() }
+    } else if sub == "note-on" {
+        if rest >= args.len() || rest + 2 < args.len() {
+            return .Err(cli_fail("ctl note-on requires <midi> [velocity]"))
+        }
+        let midi = match parse_u8_arg(args[rest], "midi", 127u8) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let vel: f32 = if rest + 1 < args.len() {
+            let v = match parse_f32_arg(args[rest + 1], "velocity") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            if v < 0.0 || v > 1.0 {
+                return .Err(cli_fail("velocity out of range (0.0..=1.0): $v"))
+            }
+            v
+        } else {
+            0.85
+        }
+        ControlCmd.NoteOn { midi, velocity: vel }
+    } else if sub == "note-off" {
+        if rest + 1 != args.len() { return .Err(cli_fail("ctl note-off requires <midi>")) }
+        let midi = match parse_u8_arg(args[rest], "midi", 127u8) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        ControlCmd.NoteOff { midi }
+    } else if sub == "panic" {
+        if rest < args.len() { return .Err(cli_fail("ctl panic takes no arguments")) }
+        ControlCmd.AllNotesOff
+    } else if sub == "step" {
+        match parse_ctl_step(args, rest) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+    } else if sub == "transport" {
+        match parse_ctl_transport(args, rest) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+    } else if sub == "qa" {
+        let bars: u32 = 2
+        let j = rest
+        while j < args.len() {
+            if args[j] == "--bars" {
+                let raw = match next_arg(args, mut j, "--bars") {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                bars = match parse_u32_range(raw, "bars", 1, 8) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                return .Err(cli_fail("unknown flag '${args[j]}' for ctl qa"))
+            }
+            j += 1
+        }
+        ControlCmd.RunQa { bars }
+    } else if sub == "render" {
+        if rest >= args.len() { return .Err(cli_fail("ctl render requires <wav_path> [--bars N]")) }
+        let path = args[rest].clone()
+        let bars: u32 = 2
+        let j = rest + 1
+        while j < args.len() {
+            if args[j] == "--bars" {
+                let raw = match next_arg(args, mut j, "--bars") {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                bars = match parse_u32_range(raw, "bars", 1, 8) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                return .Err(cli_fail("unknown flag '${args[j]}' for ctl render"))
+            }
+            j += 1
+        }
+        ControlCmd.RenderWav { path, bars }
+    } else if sub == "export-blood" {
+        if rest < args.len() { return .Err(cli_fail("ctl export-blood takes no arguments")) }
+        ControlCmd.ExportBlood
+    } else if sub == "logs" {
+        let limit: u32 = 50
+        let j = rest
+        while j < args.len() {
+            if args[j] == "--limit" {
+                let raw = match next_arg(args, mut j, "--limit") {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                limit = match parse_u32_range(raw, "limit", 1, 1000) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                return .Err(cli_fail("unknown flag '${args[j]}' for ctl logs"))
+            }
+            j += 1
+        }
+        ControlCmd.Logs { limit }
+    } else if sub == "quit" {
+        if rest < args.len() { return .Err(cli_fail("ctl quit takes no arguments")) }
+        ControlCmd.Quit
+    } else {
+        return .Err(cli_fail("unknown ctl subcommand '$sub'"))
+    }
+    .Ok(CliCommand.Ctl { spec: CtlInvocation { socket, timeout_ms, cmd } })
+}
+
+priv fn parse_render_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let out_path: Option<str> = .None
+    let preset: Option<str> = .None
+    let bars: u32 = 2
+    let format = WavFormat.Pcm24
+    let bpm: Option<f32> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" {
+            let p = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            preset = .Some(p)
+        } else if a == "--bars" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            bars = match parse_u32_range(raw, "bars", 1, 8) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        } else if a == "--format" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            format = match WavFormat.from_name(raw) {
+                .Some(f) => f,
+                .None => return .Err(cli_fail("invalid WAV format '$raw' (expected pcm16, pcm24, or f32)")),
+            }
+        } else if a == "--bpm" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let v = match parse_f32_arg(raw, "bpm") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            if v < SEQ_MIN_BPM || v > SEQ_MAX_BPM {
+                return .Err(cli_fail("bpm out of range (60..=200): $v"))
+            }
+            bpm = .Some(v)
+        } else if a.starts_with("-") {
+            return .Err(cli_fail("unknown flag '$a' for render"))
+        } else if out_path is .None {
+            out_path = .Some(a.clone())
+        } else {
+            return .Err(cli_fail("unexpected extra argument '$a' for render"))
+        }
+        i += 1
+    }
+    let path = match out_path {
+        .Some(p) => p,
+        .None => return .Err(cli_fail("pulse render requires <out.wav>")),
+    }
+    .Ok(CliCommand.Render { spec: RenderInvocation { path, preset, bars, format, bpm } })
+}
+
+priv fn parse_qa_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let preset: Option<str> = .None
+    let bars: u32 = 2
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" {
+            let p = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            preset = .Some(p)
+        } else if a == "--bars" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            bars = match parse_u32_range(raw, "bars", 1, 8) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            return .Err(cli_fail("unknown flag '$a' for qa"))
+        }
+        i += 1
+    }
+    .Ok(CliCommand.Qa { spec: QaInvocation { preset, bars, as_json } })
+}
+
+priv fn parse_export_blood_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let preset: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" {
+            let p = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            preset = .Some(p)
+        } else {
+            return .Err(cli_fail("unknown flag '$a' for export-blood"))
+        }
+        i += 1
+    }
+    .Ok(CliCommand.ExportBlood { spec: ExportBloodInvocation { preset } })
+}
+
+priv fn parse_mcp_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let socket: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--socket" {
+            let s = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            socket = .Some(s)
+        } else {
+            return .Err(cli_fail("unknown flag '$a' for mcp"))
+        }
+        i += 1
+    }
+    .Ok(CliCommand.Mcp { spec: McpInvocation { socket } })
+}
+
+priv fn parse_update_check_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    let as_json = false
+    let allow_prerelease = false
+    let release_json: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--allow-prerelease" {
+            allow_prerelease = true
+        } else if a == "--release-json" {
+            let raw = match next_arg(args, mut i, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            release_json = .Some(raw)
+        } else {
+            return .Err(cli_fail("unknown flag '$a' for update-check"))
+        }
+        i += 1
+    }
+    .Ok(CliCommand.UpdateCheck { spec: UpdateCheckInvocation { as_json, allow_prerelease, release_json } })
+}
+
+/// Parse command-line arguments (`argv[1..]`) into a typed `CliCommand`.
+priv fn parse_cli_args(args: [str]) -> Result<CliCommand, CliParseFailure> {
+    if args.len() == 0 {
+        return .Ok(CliCommand.Gui { launch: GuiLaunch {} })
+    }
+    let first = args[0]
+    if first == "--version" || first == "-V" || first == "version" {
+        if args.len() > 1 {
+            return .Err(cli_fail("unexpected argument '${args[1]}' after $first"))
+        }
+        return .Ok(CliCommand.Version)
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        return .Ok(CliCommand.Help)
+    }
+    if first == "ctl" {
+        return parse_ctl_args(args)
+    }
+    if first == "render" {
+        return parse_render_args(args)
+    }
+    if first == "qa" {
+        return parse_qa_args(args)
+    }
+    if first == "export-blood" {
+        return parse_export_blood_args(args)
+    }
+    if first == "mcp" {
+        return parse_mcp_args(args)
+    }
+    if first == "update-check" {
+        return parse_update_check_args(args)
+    }
+    if first.starts_with("-") {
+        return parse_gui_args(args)
+    }
+    .Err(cli_fail("unknown subcommand '$first' (try --help)"))
+}

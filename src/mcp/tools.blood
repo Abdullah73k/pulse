@@ -1,0 +1,373 @@
+/// Official `pkg/mcp` tool catalog, JSON schemas, and typed argument/response payloads for Pulse.
+namespace pulse
+
+priv const MCP_TOOL_COUNT: u64 = 17
+
+@derive(Eq, Show, std.Json)
+priv struct McpScreenshotArgs {
+    priv path: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpParamNameArgs {
+    priv name: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpSetParamArgs {
+    priv name: str
+    priv value: f64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpPresetNameArgs {
+    priv name: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct McpNoteOnArgs {
+    priv midi: u8
+    priv velocity: f32 = 0.85
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct McpNoteOffArgs {
+    priv midi: u8
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpSetStepArgs {
+    priv lane: str
+    priv step: u8
+    priv active: bool
+    priv note: Option<u8> = .None
+    priv velocity: f32 = 0.85
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct McpSetTransportArgs {
+    priv playing: Option<bool> = .None
+    priv bpm: Option<f32> = .None
+    priv swing: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct McpQaArgs {
+    priv bars: u32 = 2
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpRenderWavArgs {
+    priv path: str
+    priv bars: u32 = 2
+    priv format: str = "pcm24"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct McpLogsArgs {
+    priv limit: u32 = 50
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpParamItem {
+    priv key: str
+    priv label: str
+    priv section: str
+    priv unit: str
+    priv value: f32
+    priv normalized: f32
+    priv display: str
+    priv min: f32
+    priv max: f32
+    priv default_value: f32
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpPresetItem {
+    priv name: str
+    priv category: str
+    priv engine: str
+    priv description: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpStatusPayload {
+    priv mode: str
+    priv version: str
+    priv socket: str
+    priv preset: str
+    priv engine: str
+    priv playing: bool
+    priv bpm: f32
+    priv swing_pct: f32
+    priv active_notes: Vec<u8>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpParamMutation {
+    priv mode: str
+    priv name: str
+    priv value: f32
+    priv display: str
+    priv source: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpStepMutation {
+    priv mode: str
+    priv lane: str
+    priv step: u8
+    priv active: bool
+    priv velocity: f32
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpTransportPayload {
+    priv mode: str
+    priv playing: bool
+    priv bpm: f32
+    priv swing_pct: f32
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpRenderPayload {
+    priv mode: str
+    priv path: str
+    priv format: str
+    priv bars: u32
+    priv bytes: u64
+    priv bpm: f32
+}
+
+@derive(Eq, Show, std.Json)
+priv struct McpLogsPayload {
+    priv mode: str
+    priv entries: Vec<str>
+}
+
+priv fn mcp_schema_or_empty(raw: str) -> Result<mcp.Schema, str> {
+    match try mcp.Schema.parse(raw) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid internal MCP tool schema"),
+    }
+}
+
+priv fn mcp_add_tool(
+    mut tools: Vec<mcp.Tool>,
+    name: str,
+    description: str,
+    schema_raw: str,
+    read_only: bool,
+    idempotent: bool,
+) -> Result<(), str> {
+    let schema = match mcp_schema_or_empty(schema_raw) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(false),
+    }
+    let t = mcp.Tool.new(name.clone(), description.clone(), move schema).with_annotations(move ann)
+    tools.push(move t)
+    .Ok(())
+}
+
+/// Construct the canonical 17-tool Pulse `mcp.Catalog`.
+priv fn mcp_build_catalog() -> Result<mcp.Catalog, str> {
+    let tools: Vec<mcp.Tool> = []
+
+    match mcp_add_tool(
+        mut tools,
+        "pulse_status",
+        "Get Pulse synthesizer status, current preset, engine, transport, and live GUI connection state.",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_inspect",
+        "Inspect the live Liquid Glass UI tree, knob rectangles, and layout audit warnings (requires live or headless GUI).",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_screenshot",
+        "Capture a full-window offscreen Metal PNG screenshot of the running Pulse studio to disk.",
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Destination PNG file path."}},"required":["path"],"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_list_params",
+        "List all 24 synthesizer parameters with keys, sections, units, ranges, and current values.",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_get_param",
+        "Read a single synthesizer parameter by key (e.g. cutoff_hz, resonance, reverb_mix, chorus_mix).",
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Parameter key from pulse_list_params."}},"required":["name"],"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_set_param",
+        "Set a synthesizer parameter live (triggers the violet Liquid Glass AI halo on the modulated knob when GUI is running).",
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Parameter key (e.g. cutoff_hz, resonance, drive, reverb_mix)."},"value":{"type":"number","description":"Target value in parameter units (clamped to valid range)."}},"required":["name","value"],"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_list_presets",
+        "List all 10 curated Pulse presets across Analog, FM, Reese, Pluck, Chiptune, and Choir engines.",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_load_preset",
+        "Load a curated preset by name (e.g. 'Crimson Moon', 'Juno Velvet', 'FM Crystal Bell').",
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Preset name from pulse_list_presets."}},"required":["name"],"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_note_on",
+        "Trigger a live MIDI note on the synthesizer (lights the violet AI key glow in the GUI).",
+        r#"{"type":"object","properties":{"midi":{"type":"integer","minimum":0,"maximum":127,"description":"MIDI note number (60 = C4)."},"velocity":{"type":"number","minimum":0.0,"maximum":1.0,"default":0.85,"description":"Note velocity (0.0..1.0)."}},"required":["midi"],"additionalProperties":false}"#,
+        false,
+        false,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_note_off",
+        "Release a sounding MIDI note on the synthesizer.",
+        r#"{"type":"object","properties":{"midi":{"type":"integer","minimum":0,"maximum":127,"description":"MIDI note number to release."}},"required":["midi"],"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_set_step",
+        "Program a step on the 16-step groovebox sequencer (kick, rim, clap, hat, or synth).",
+        r#"{"type":"object","properties":{"lane":{"type":"string","enum":["kick","rim","snare","clap","hat","synth"]},"step":{"type":"integer","minimum":0,"maximum":15},"active":{"type":"boolean"},"note":{"type":"integer","minimum":0,"maximum":127,"description":"Optional MIDI note for synth lane."},"velocity":{"type":"number","minimum":0.0,"maximum":1.0,"default":0.85}},"required":["lane","step","active"],"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_set_transport",
+        "Start/stop playback or change BPM (60..200) and swing percentage (50..72).",
+        r#"{"type":"object","properties":{"playing":{"type":"boolean"},"bpm":{"type":"number","minimum":60,"maximum":200},"swing":{"type":"number","minimum":50,"maximum":72}},"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_qa",
+        "Run Pulse's Silent Critic audio QA battery (LUFS, true peak dBTP, spectral balance, stereo correlation, sub spread, groove correlation).",
+        r#"{"type":"object","properties":{"bars":{"type":"integer","minimum":1,"maximum":8,"default":2}},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_render_wav",
+        "Render a deterministic mastered stereo 48 kHz WAV file of the current synth patch and 16-step sequence.",
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Destination WAV file path."},"bars":{"type":"integer","minimum":1,"maximum":8,"default":2},"format":{"type":"string","enum":["pcm16","pcm24","f32"],"default":"pcm24"}},"required":["path"],"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_export_blood",
+        "Generate copy-paste-runnable Blood pkg/audio code matching the current synth patch and 16-step sequence.",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_logs",
+        "Read recent Pulse runtime and control-plane log messages.",
+        r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}},"additionalProperties":false}"#,
+        true,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match mcp_add_tool(
+        mut tools,
+        "pulse_quit",
+        "Gracefully shut down a running live or headless Pulse instance.",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        false,
+        true,
+    ) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+
+    match try mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools }) {
+        .Ok(cat) => .Ok(cat),
+        .Err(_) => .Err("failed to construct Pulse MCP catalog"),
+    }
+}
