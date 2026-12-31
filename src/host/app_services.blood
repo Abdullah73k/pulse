@@ -1,0 +1,78 @@
+/// Effect-layer runtime configuration (`AppServices`) pairing live macOS CoreAudio,
+/// Unix-domain control sockets, and Metal windows with zero-FFI Demo, Headless, and Test layers.
+/// Provide `.Live` only in `src/main.blood` and test files per `AGENTS.md`.
+namespace pulse
+
+/// Operating mode selected at startup by CLI flags or test harnesses.
+@derive(Copy, Eq, Show)
+pub enum AppRuntimeMode {
+    DesktopLive
+    DemoShowcase
+    HeadlessDaemon
+    UnitTest
+}
+
+/// Runtime boundary describing host capabilities (audio mode, control socket defaults, demo flags).
+pub service AppServices {
+    fn runtime_mode() -> AppRuntimeMode
+    fn is_demo() -> bool
+    fn is_headless() -> bool
+    fn allow_control_socket() -> bool
+    fn resolve_socket_path(explicit: Option<str>) -> str
+}
+
+/// Production desktop layer: real CoreAudio output + live Unix-domain control socket.
+pub layer AppServices.Live: AppServices needs { std.sys.Env } {
+    fn runtime_mode() -> AppRuntimeMode { AppRuntimeMode.DesktopLive }
+    fn is_demo() -> bool { false }
+    fn is_headless() -> bool { false }
+    fn allow_control_socket() -> bool { true }
+    fn resolve_socket_path(explicit: Option<str>) -> str {
+        match explicit {
+            .Some(p) => if p.is_empty() { control_default_socket_path(false) } else { p.clone() }
+            .None => control_default_socket_path(false)
+        }
+    }
+}
+
+/// Deterministic showcase layer for `--demo --headless-render` and `--demo --motion-trace`.
+pub layer AppServices.Demo: AppServices needs { std.sys.Env } {
+    fn runtime_mode() -> AppRuntimeMode { AppRuntimeMode.DemoShowcase }
+    fn is_demo() -> bool { true }
+    fn is_headless() -> bool { true }
+    fn allow_control_socket() -> bool { false }
+    fn resolve_socket_path(explicit: Option<str>) -> str {
+        match explicit {
+            .Some(p) => if p.is_empty() { control_default_socket_path(true) } else { p.clone() }
+            .None => control_default_socket_path(true)
+        }
+    }
+}
+
+/// Headless Metal daemon layer for `--demo --headless-daemon` (offscreen Metal + live Unix socket).
+pub layer AppServices.Headless: AppServices needs { std.sys.Env } {
+    fn runtime_mode() -> AppRuntimeMode { AppRuntimeMode.HeadlessDaemon }
+    fn is_demo() -> bool { true }
+    fn is_headless() -> bool { true }
+    fn allow_control_socket() -> bool { true }
+    fn resolve_socket_path(explicit: Option<str>) -> str {
+        match explicit {
+            .Some(p) => if p.is_empty() { control_default_socket_path(true) } else { p.clone() }
+            .None => control_default_socket_path(true)
+        }
+    }
+}
+
+/// Pure in-memory layer for unit tests (never touches real CoreAudio or real home sockets).
+pub layer AppServices.Test: AppServices {
+    fn runtime_mode() -> AppRuntimeMode { AppRuntimeMode.UnitTest }
+    fn is_demo() -> bool { true }
+    fn is_headless() -> bool { true }
+    fn allow_control_socket() -> bool { false }
+    fn resolve_socket_path(explicit: Option<str>) -> str {
+        match explicit {
+            .Some(p) => if p.is_empty() { "/tmp/pulse-test.sock" } else { p.clone() }
+            .None => "/tmp/pulse-test.sock"
+        }
+    }
+}

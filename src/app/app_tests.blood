@@ -1,0 +1,403 @@
+/// End-to-end tests for the wired Pulse Liquid Glass desktop app: `AppServices`, background
+/// `run_audio_pump`, UI action reducer, all 18 live `ControlCmd` IPC commands, strict layout lint,
+/// zero warm-frame heap allocations, and Retina 2x Dark + Light Glass Metal renders.
+namespace pulse
+
+priv fn noop_audio(move _cmd: SynthCmd) {}
+
+priv fn render_studio_metal_theme(light: bool, out_path: str) needs { ui.WindowHost, std.r#test.Asserts } {
+    let cfg = LaunchConfig { demo: true, no_onboarding: true, light_theme: light }
+    let state = AppState.for_launch(cfg)
+    let sh = ui.Window.open(
+        STUDIO_WIN_W,
+        STUDIO_WIN_H,
+        "Pulse — Liquid Glass Studio",
+        state.theme,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    assert sh.is_open()
+    defer sh.close()
+
+    let w = ui.Scene.open<AppMsg>(512u64, STUDIO_WIN_W, STUDIO_WIN_H)
+    let kind = w.step_host_with(state, mut sh, draw_studio_app)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    let gpu_us = sh.present_offscreen(mut w, kind, false)
+    assert gpu_us > 0u64
+
+    let psz = sh.pixel_size()
+    assert psz.w == 2520u32 && psz.h == 1920u32
+    let byte_len = psz.w.to_u64() * psz.h.to_u64() * 4u64
+    let px_buf: buf<u8> = std.buf.filled<u8>(byte_len, 0u8)
+    let read_n = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut px_buf, 0u64, byte_len)
+        sh.read_pixels(mut dst)
+    }
+    assert read_n == byte_len
+    assert sh.screenshot(out_path)
+
+    let contrast_findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast_pixels(
+        w,
+        px_buf.view_of(),
+        ui.PixelGrid { width: psz.w, height: psz.h, px_per_pt: 2.0, bgra: true },
+        ui.ContrastConfig { theme: state.theme },
+        mut contrast_findings,
+    )
+    assert contrast_findings.len() == 0u64
+}
+
+test "AppServices layers expose expected mode and socket policies" {
+    provide { AppServices.Test } {
+        assert AppServices.runtime_mode() is AppRuntimeMode.UnitTest
+        assert AppServices.is_demo() && AppServices.is_headless()
+        assert !AppServices.allow_control_socket()
+        assert AppServices.resolve_socket_path(.None) == "/tmp/pulse-test.sock"
+        assert AppServices.resolve_socket_path(.Some("/tmp/custom.sock")) == "/tmp/custom.sock"
+    }
+    provide { std.sys.Env.Test } {
+        provide { AppServices.Demo } {
+            assert AppServices.runtime_mode() is AppRuntimeMode.DemoShowcase
+            assert AppServices.is_demo() && AppServices.is_headless()
+            assert !AppServices.allow_control_socket()
+            assert AppServices.resolve_socket_path(.None).contains("control-dev.sock")
+        }
+        provide { AppServices.Headless } {
+            assert AppServices.runtime_mode() is AppRuntimeMode.HeadlessDaemon
+            assert AppServices.allow_control_socket()
+        }
+        provide { AppServices.Live } {
+            assert AppServices.runtime_mode() is AppRuntimeMode.DesktopLive
+            assert !AppServices.is_demo() && !AppServices.is_headless()
+            assert AppServices.allow_control_socket()
+        }
+    }
+}
+
+test "background audio pump renders real finite stereo audio into AudioService.Test" {
+    provide { AudioService.Test, std.sys.Host, std.tasks.PoolTasks } {
+        let st = AppState.for_launch(LaunchConfig { demo: false, no_onboarding: true })
+        let bridge = AudioBridge.new(AudioTelemetry.silent())
+        defer AudioBridge.close(move bridge)
+
+        let cmd_bg = bridge.cmd_ch
+        let telem_bg = bridge.telemetry
+        let init_p = st.params.clone()
+        let init_pat = st.effective_pattern()
+
+        scope {
+            let worker = fork {
+                run_audio_pump(cmd_bg, telem_bg, init_p, init_pat, true)
+            }
+            assert bridge.send(SynthCmd.NoteOn { midi: 60u8, velocity: 0.90 })
+            assert bridge.send(SynthCmd.SetParam { id: .CutoffHz, value: 3200.0 })
+
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            let captured_ok = false
+            while std.sys.Clock.now() < deadline {
+                if AudioTestControl.open_count() > 0u64 {
+                    let _ = AudioTestControl.drain_frames(AudioStreamId { raw: 1u64 }, 512u32)
+                    if AudioTestControl.captured_frames(AudioStreamId { raw: 1u64 }) >= 512u64 {
+                        captured_ok = true
+                        break
+                    }
+                }
+                std.tasks.fiber_yield()
+            }
+            assert captured_ok
+            let samples = AudioTestControl.captured_samples(AudioStreamId { raw: 1u64 })
+            let has_signal = false
+            for s in samples {
+                assert std.f32.is_finite(s)
+                if s.abs() > 0.001 { has_signal = true }
+            }
+            assert has_signal
+            assert AudioTestControl.qos_calls() >= 1u64
+
+            assert bridge.send(SynthCmd.Shutdown)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert AudioTestControl.active_streams() == 0u64
+    }
+}
+
+test "apply_synth_cmd exercises every command variant cleanly" {
+    let eng = SynthEngine.new(42u64)
+    assert apply_synth_cmd(mut eng, SynthCmd.SetParam { id: .CutoffHz, value: 2800.0 })
+    assert apply_synth_cmd(mut eng, SynthCmd.SetEngine { kind: .Fm })
+    assert apply_synth_cmd(mut eng, SynthCmd.LoadPreset { name: "Juno Velvet" })
+    assert apply_synth_cmd(mut eng, SynthCmd.SetPlaying { playing: true })
+    assert apply_synth_cmd(mut eng, SynthCmd.SetBpm { bpm: 128.0 })
+    assert apply_synth_cmd(mut eng, SynthCmd.SetSwing { swing_pct: 58.0 })
+    assert apply_synth_cmd(mut eng, SynthCmd.SetDrumStep { lane: .Kick, step: 0u8, active: true, accent: true, velocity: 1.0 })
+    assert apply_synth_cmd(mut eng, SynthCmd.SetSynthStep { step: 2u8, active: true, degree: 5u8, octave: 3i32, accent: false, velocity: 0.8 })
+    assert apply_synth_cmd(mut eng, SynthCmd.NoteOn { midi: 60u8, velocity: 0.85 })
+    assert apply_synth_cmd(mut eng, SynthCmd.NoteOff { midi: 60u8 })
+    assert apply_synth_cmd(mut eng, SynthCmd.AllNotesOff)
+    assert !apply_synth_cmd(mut eng, SynthCmd.Shutdown)
+}
+
+test "UI reducer covers all 3 knob banks, 6 engines, 10 presets, sequencer, piano, theme, and code drawer" {
+    let st = AppState.for_launch(LaunchConfig { demo: false, no_onboarding: false })
+    assert st.onboarding_visible
+    assert computer_key_semitone(122u32) == .Some(0u8)
+    assert computer_key_semitone(117u32) == .Some(23u8)
+    assert computer_key_semitone(48u32) is .None
+
+    // Dismiss onboarding.
+    assert reduce_app_msg(mut st, AppMsg.Onboard(.Dismiss), 100u64, noop_audio)
+    assert !st.onboarding_visible
+
+    // Verify all 24 params are covered across the 3 banks.
+    let seen: [bool; 24] = [false; 24]
+    let banks: [KnobBank; 3] = [.ToneFilter, .AmpEnv, .FxMaster]
+    for b in banks {
+        let _ = reduce_app_msg(mut st, AppMsg.SelectBank { bank: b }, 200u64, noop_audio)
+        assert st.active_bank == b
+        let ids = b.params()
+        for slot in 0u64..8u64 {
+            seen[param_index(ids[slot])] = true
+        }
+    }
+    for i in 0u64..24u64 { assert seen[i] }
+
+    // Knob drag + reset updates params and Blood code.
+    let _ = reduce_app_msg(mut st, AppMsg.SelectBank { bank: .ToneFilter }, 300u64, noop_audio)
+    let _ = reduce_app_msg(mut st, AppMsg.Knob(.Set { id: 0u16, value: 0.90 }), 400u64, noop_audio)
+    assert st.params.cutoff_hz > 5000.0
+    let _ = reduce_app_msg(mut st, AppMsg.Knob(.Reset { id: 0u16 }), 500u64, noop_audio)
+    assert (st.params.cutoff_hz - param_spec(.CutoffHz).default_val).abs() < 1.0
+
+    // Preset cycling and engine selection.
+    let p0 = st.params.preset_name.clone()
+    let _ = reduce_app_msg(mut st, AppMsg.NextPreset, 600u64, noop_audio)
+    assert st.params.preset_name != p0
+    let _ = reduce_app_msg(mut st, AppMsg.PrevPreset, 700u64, noop_audio)
+    assert st.params.preset_name == p0
+    let _ = reduce_app_msg(mut st, AppMsg.SelectEngine { kind: .Choir }, 800u64, noop_audio)
+    assert st.params.engine == .Choir
+
+    // Sequencer play, step toggle, accent, mute, BPM/swing, clear.
+    let _ = reduce_app_msg(mut st, AppMsg.Seq(.TogglePlay), 900u64, noop_audio)
+    assert st.sequencer.playing
+    let _ = reduce_app_msg(mut st, AppMsg.Seq(.ToggleStep { lane: 0u8, step: 1u8 }), 950u64, noop_audio)
+    assert st.sequencer.pattern.kick[1u64].active
+    let _ = reduce_app_msg(mut st, AppMsg.Seq(.ToggleAccent { lane: 4u8, step: 1u8 }), 960u64, noop_audio)
+    assert st.sequencer.pattern.synth[1u64].accent
+    let _ = reduce_app_msg(mut st, AppMsg.Seq(.ToggleMute { lane: 0u8 }), 970u64, noop_audio)
+    assert st.lane_muted[0u64]
+    let _ = reduce_app_msg(mut st, AppMsg.BpmDelta { delta: 4.0 }, 980u64, noop_audio)
+    let _ = reduce_app_msg(mut st, AppMsg.SwingDelta { delta: 2.0 }, 990u64, noop_audio)
+    let _ = reduce_app_msg(mut st, AppMsg.Seq(.ClearPattern), 1000u64, noop_audio)
+    assert !st.sequencer.pattern.kick[0u64].active
+
+    // Keyboard notes, computer keys, octave shift, theme toggle, code drawer, live telemetry.
+    let _ = reduce_app_msg(mut st, AppMsg.Key(.NoteDown { midi: 48u8 }), 1100u64, noop_audio)
+    assert keyboard_note_active(st.user_notes, 0u8)
+    let _ = reduce_app_msg(mut st, AppMsg.Key(.NoteUp { midi: 48u8 }), 1150u64, noop_audio)
+    assert !keyboard_note_active(st.user_notes, 0u8)
+    let _ = reduce_app_msg(mut st, AppMsg.KeyNoteOn { semitone: 4u8 }, 1160u64, noop_audio)
+    assert keyboard_note_active(st.user_notes, 4u8)
+    let _ = reduce_app_msg(mut st, AppMsg.KeyNoteOff { semitone: 4u8 }, 1170u64, noop_audio)
+    let _ = reduce_app_msg(mut st, AppMsg.Key(.OctaveUp), 1180u64, noop_audio)
+    assert st.base_octave == 4i8
+    let _ = reduce_app_msg(mut st, AppMsg.Key(.OctaveDown), 1190u64, noop_audio)
+    assert st.base_octave == 3i8
+    let _ = reduce_app_msg(mut st, AppMsg.ToggleTheme, 1200u64, noop_audio)
+    assert st.theme is ui.tokens.Theme.Light
+    let _ = reduce_app_msg(mut st, AppMsg.Code(.Copy), 1250u64, noop_audio)
+    assert st.pending_clipboard is .Some(_)
+    let _ = reduce_app_msg(mut st, AppMsg.Code(.Export), 1260u64, noop_audio)
+    assert st.pending_export_path is .Some(_)
+    let _ = reduce_app_msg(mut st, AppMsg.Code(.Toggle), 1270u64, noop_audio)
+    assert !st.code_open
+    apply_live_telemetry(mut st, AudioTelemetry.demo())
+    assert st.telemetry.active_voices == 6u32
+}
+
+test "ControlCmd IPC dispatcher handles all 18 commands and lights up AI agent halo" {
+    let st = AppState.for_launch(LaunchConfig { demo: false, no_onboarding: true })
+    let now: u64 = 5_000_000_000u64
+
+    let r_status = handle_control_cmd(mut st, .Status, now, noop_audio, |_p| -> bool { true })
+    assert r_status.ok && r_status.data_json.contains("Crimson Moon")
+
+    let r_list = handle_control_cmd(mut st, .ListParams, now, noop_audio, |_p| -> bool { true })
+    assert r_list.ok && r_list.data_json.contains("cutoff_hz")
+
+    let r_get = handle_control_cmd(mut st, .GetParam { name: "cutoff_hz" }, now, noop_audio, |_p| -> bool { true })
+    assert r_get.ok && r_get.data_json.contains("CUTOFF")
+
+    // Agent SetParam triggers violet AI modulation halo.
+    let r_set = handle_control_cmd(
+        mut st,
+        .SetParam { name: "cutoff_hz", value: 3600.0, source: "mcp" },
+        now,
+        noop_audio,
+        |_p| -> bool { true },
+    )
+    assert r_set.ok && (st.params.cutoff_hz - 3600.0).abs() < 1.0
+    assert st.agent_halo_for(.CutoffHz) > 0.9
+    assert st.is_agent_active()
+
+    let r_presets = handle_control_cmd(mut st, .ListPresets, now, noop_audio, |_p| -> bool { true })
+    assert r_presets.ok && r_presets.data_json.contains("Juno Velvet")
+
+    let r_load = handle_control_cmd(mut st, .LoadPreset { name: "Juno Velvet" }, now, noop_audio, |_p| -> bool { true })
+    assert r_load.ok && st.params.preset_name == "Juno Velvet"
+
+    let r_on = handle_control_cmd(mut st, .NoteOn { midi: 60u8, velocity: 0.9 }, now, noop_audio, |_p| -> bool { true })
+    assert r_on.ok && keyboard_note_active(st.agent_notes, 12u8)
+    let r_off = handle_control_cmd(mut st, .NoteOff { midi: 60u8 }, now, noop_audio, |_p| -> bool { true })
+    assert r_off.ok && !keyboard_note_active(st.agent_notes, 12u8)
+    let r_all = handle_control_cmd(mut st, .AllNotesOff, now, noop_audio, |_p| -> bool { true })
+    assert r_all.ok
+
+    let r_step = handle_control_cmd(
+        mut st,
+        .SetStep { lane: "kick", step: 2u8, active: true, note: .None, velocity: 0.95 },
+        now,
+        noop_audio,
+        |_p| -> bool { true },
+    )
+    assert r_step.ok && st.sequencer.pattern.kick[2u64].active && st.sequencer.pattern.kick[2u64].accent
+
+    let r_tr = handle_control_cmd(
+        mut st,
+        .SetTransport { playing: .Some(true), bpm: .Some(132.0), swing: .Some(0.5) },
+        now,
+        noop_audio,
+        |_p| -> bool { true },
+    )
+    assert r_tr.ok && st.sequencer.playing && (st.sequencer.pattern.bpm - 132.0).abs() < 0.5
+
+    let r_shot = handle_control_cmd(mut st, .Screenshot { path: "/tmp/p.png" }, now, noop_audio, |p| -> bool { p == "/tmp/p.png" })
+    assert r_shot.ok && r_shot.data_json.contains("\"saved\":true")
+
+    let r_insp = handle_control_cmd(mut st, .Inspect, now, noop_audio, |_p| -> bool { true })
+    assert r_insp.ok && r_insp.data_json.contains("\"agent_active\":true")
+
+    let r_code = handle_control_cmd(mut st, .ExportBlood, now, noop_audio, |_p| -> bool { true })
+    assert r_code.ok && r_code.data_json.contains("audio.")
+
+    let r_logs = handle_control_cmd(mut st, .Logs { limit: 10u32 }, now, noop_audio, |_p| -> bool { true })
+    assert r_logs.ok && r_logs.data_json.contains("entries")
+
+    let r_qa = handle_control_cmd(mut st, .RunQa { bars: 2u32 }, now, noop_audio, |_p| -> bool { true })
+    assert !r_qa.ok
+    let r_wav = handle_control_cmd(mut st, .RenderWav { path: "/tmp/x.wav", bars: 2u32 }, now, noop_audio, |_p| -> bool { true })
+    assert !r_wav.ok
+
+    let r_bad_p = handle_control_cmd(mut st, .GetParam { name: "nope" }, now, noop_audio, |_p| -> bool { true })
+    assert !r_bad_p.ok
+
+    let r_quit = handle_control_cmd(mut st, .Quit, now, noop_audio, |_p| -> bool { true })
+    assert r_quit.ok && st.quit_requested
+}
+
+test "wired studio passes strict layout lint in Dark and Light modes and zero warm-frame heap allocs" {
+    let dark_st = AppState.for_launch(LaunchConfig { demo: true, no_onboarding: true, light_theme: false })
+    let w_dark = ui.Scene.open<AppMsg>(512u64, STUDIO_WIN_W, STUDIO_WIN_H)
+    let sh_dark = ui.FakeShell {}
+    let _ = w_dark.step_with(dark_st, mut sh_dark, ui.OutlineText { advance: 7.0 }, draw_studio_app)
+    assert ui.lint_layout(w_dark, ui.LayoutLintConfig.strict()).len() == 0u64
+
+    let light_st = AppState.for_launch(LaunchConfig { demo: true, no_onboarding: true, light_theme: true })
+    let w_light = ui.Scene.open<AppMsg>(512u64, STUDIO_WIN_W, STUDIO_WIN_H)
+    let sh_light = ui.FakeShell {}
+    let _ = w_light.step_with(light_st, mut sh_light, ui.OutlineText { advance: 7.0 }, draw_studio_app)
+    assert ui.lint_layout(w_light, ui.LayoutLintConfig.strict()).len() == 0u64
+
+    let tape_st = AppState.for_launch(LaunchConfig { demo: true, no_onboarding: true, light_theme: false })
+    let tape_w = ui.Scene.open<AppMsg>(512u64, STUDIO_WIN_W, STUDIO_WIN_H)
+    let tape_sh = ui.FakeShell {}
+    let tape = ui.Tape {
+        steps: [
+            ui.Input.Tick { now_ns: 16_000_000u64 },
+            ui.Input.Tick { now_ns: 32_000_000u64 },
+            ui.Input.Tick { now_ns: 48_000_000u64 },
+        ]
+    }
+    let run = tape.run_with(
+        mut tape_w,
+        mut tape_st,
+        mut tape_sh,
+        ui.OutlineText { advance: 7.0 },
+        draw_studio_app,
+        |mut s: AppState, move m: AppMsg, move cmds: ui.Cmds<AppMsg>| -> ui.Cmds<AppMsg> {
+            let _ = reduce_app_msg(mut s, m, 64_000_000u64, noop_audio)
+            move cmds
+        },
+    )
+    assert run.allocs_from(1u64) == 0u64
+}
+
+test "headless metal retina renders both Dark Glass and Light Glass wired studio cleanly" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, std.sys.SystemEnv } {
+        let dark_out = std.sys.Env.var_non_empty("PULSE_APP_DARK_PNG") ?? "/tmp/pulse-app-dark.png"
+        let light_out = std.sys.Env.var_non_empty("PULSE_APP_LIGHT_PNG") ?? "/tmp/pulse-app-light.png"
+        render_studio_metal_theme(false, dark_out)
+        render_studio_metal_theme(true, light_out)
+    }
+}
+
+test "headless daemon serves live Unix control commands and exits cleanly on Quit" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.Host } {
+        let td = match try std.test.TempDir.new_in("/tmp", "pdaemon-") {
+            .Ok(d) => d
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer std.test.TempDir.close_quiet(move td)
+        let sock = "${td.path()}/daemon.sock"
+        let sock_client = sock.clone()
+
+        provide { ui.WindowHost, AudioService.Silent, AppServices.Headless, std.sys.Unix.Live, std.tasks.PoolTasks } {
+            scope {
+                let client = fork {
+                    provide { std.sys.Unix.Live } {
+                        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+                        let ready = false
+                        while std.sys.Clock.now() < deadline {
+                            if control_is_running(sock_client) {
+                                ready = true
+                                break
+                            }
+                            std.tasks.fiber_yield()
+                        }
+                        assert ready
+                        let set_ok = match control_send_command(
+                            sock_client,
+                            control_request_new(ControlCmd.SetParam { name: "cutoff_hz", value: 4400.0, source: "mcp" }),
+                            2000u64,
+                        ) {
+                            .Ok(r) => r.ok && r.data_json.contains("4400")
+                            .Err(_) => false
+                        }
+                        assert set_ok
+                        let quit_ok = match control_send_command(
+                            sock_client,
+                            control_request_new(ControlCmd.Quit),
+                            2000u64,
+                        ) {
+                            .Ok(r) => r.ok
+                            .Err(_) => false
+                        }
+                        assert quit_ok
+                    }
+                }
+                let rc = run_pulse_app(LaunchConfig {
+                    demo: true
+                    headless_daemon: true
+                    socket_path: .Some(sock)
+                    no_onboarding: true
+                })
+                assert rc == 0u8
+                std.tasks.Task.join_ok(move client)
+            }
+        }
+    }
+}

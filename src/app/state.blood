@@ -1,0 +1,622 @@
+/// Complete desktop studio state (`AppState`), 3-bank 24-parameter knob mapping, live telemetry
+/// cache, AI-agent halo timers, and zero-alloc pre-tokenized Blood score display cache.
+namespace pulse
+
+pub const AI_HALO_DECAY_NS: u64 = 1_800_000_000u64
+pub const TOAST_DURATION_NS: u64 = 2_400_000_000u64
+pub const COPIED_BADGE_NS: u64 = 1_800_000_000u64
+pub const LOG_RING_CAP: u64 = 128u64
+
+/// Three 8-knob macro banks exposing all 24 `ParamId` parameters on the 2x4 Liquid Glass matrix.
+@derive(Copy, Eq, Hash, Show)
+pub enum KnobBank {
+    ToneFilter
+    AmpEnv
+    FxMaster
+}
+
+/// Returns the compact UI tab label for `bank`.
+pub fn KnobBank.label(bank: KnobBank) -> str {
+    match bank {
+        .ToneFilter => "Tone & Filter"
+        .AmpEnv => "Amp & Env"
+        .FxMaster => "FX & Master"
+    }
+}
+
+/// Returns the 8 `ParamId`s controlled by `bank` in top-left to bottom-right grid order.
+pub fn KnobBank.params(bank: KnobBank) -> [ParamId; 8] {
+    match bank {
+        .ToneFilter => [
+            .CutoffHz, .Resonance, .Drive, .FilterEnv,
+            .OscShape, .Detune, .SubLevel, .Unison,
+        ]
+        .AmpEnv => [
+            .AttackMs, .DecayMs, .Sustain, .ReleaseMs,
+            .LfoRateHz, .LfoDepth, .Drift, .GlideMs,
+        ]
+        .FxMaster => [
+            .ChorusMix, .DelayMix, .DelayFeedback, .ReverbMix,
+            .ReverbDecay, .Warmth, .Noise, .MasterGain,
+        ]
+    }
+}
+
+/// Returns the 0..23 canonical index of `id` matching `all_param_ids()`.
+pub fn param_index(id: ParamId) -> u64 {
+    let all = all_param_ids()
+    for i in 0u64..PARAM_COUNT {
+        if all[i] == id { return i }
+    }
+    0u64
+}
+
+/// Returns the semantic Liquid Glass accent color assigned to `id`.
+pub fn param_accent(id: ParamId) -> StudioAccent {
+    match id {
+        .CutoffHz | .Resonance | .OscShape | .SubLevel => StudioAccent.Cyan
+        .Drive | .FilterEnv | .Warmth | .Noise => StudioAccent.Crimson
+        .Detune | .Unison | .GlideMs | .MasterGain => StudioAccent.Amber
+        .AttackMs | .DecayMs | .Sustain | .ReleaseMs => StudioAccent.Emerald
+        .LfoRateHz | .LfoDepth | .Drift | .ChorusMix | .DelayMix | .DelayFeedback | .ReverbMix | .ReverbDecay => StudioAccent.Violet
+    }
+}
+
+/// Returns true when `id` has a symmetric center detent and should render as a bipolar knob.
+pub fn param_is_bipolar(id: ParamId) -> bool {
+    id is ParamId.FilterEnv
+}
+
+/// Live audio thread telemetry snapshot published non-blockingly into the UI thread.
+pub struct AudioTelemetry {
+    pub scope: [f32; 49]
+    pub stems: [f32; 6]
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub active_voices: u32 = 0u32
+    pub current_step: u32 = 0u32
+    pub playing: bool = false
+    pub lufs_est: f32 = -60.0
+    pub underruns: u64 = 0u64
+    pub sample_rate: u32 = 48000u32
+}
+
+/// Returns an idle zeroed telemetry snapshot.
+pub fn AudioTelemetry.silent() -> AudioTelemetry {
+    AudioTelemetry {
+        scope: [0.0; 49]
+        stems: [0.0; 6]
+    }
+}
+
+/// Returns a vibrant harmonic telemetry snapshot used for deterministic `--demo` showcases.
+pub fn AudioTelemetry.demo() -> AudioTelemetry {
+    AudioTelemetry {
+        scope: scope_demo_wave(0.45)
+        stems: [0.76, 0.54, 0.88, 0.66, 0.42, 0.81]
+        peak_l: 0.82
+        peak_r: 0.77
+        rms_l: 0.70
+        rms_r: 0.66
+        active_voices: 6u32
+        current_step: 4u32
+        playing: true
+        lufs_est: -11.4
+        underruns: 0u64
+        sample_rate: 48000u32
+    }
+}
+
+/// Complete single-source-of-truth desktop synthesizer state with pre-formatted zero-alloc caches.
+pub struct AppState {
+    pub params: SynthParams
+    pub preset_index: u64 = 0u64
+    pub pattern_index: u64 = 0u64
+    pub sequencer: SequencerState
+    pub lane_muted: [bool; 5]
+    pub active_bank: KnobBank = KnobBank.ToneFilter
+    pub knob_drag: KnobDrag
+    pub base_octave: i8 = 3i8
+    pub user_notes: u32 = 0u32
+    pub agent_notes: u32 = 0u32
+    pub telemetry: AudioTelemetry
+    pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark
+    pub code_open: bool = true
+    pub onboarding_visible: bool = true
+    pub demo_mode: bool = false
+    pub now_ns: u64 = 0u64
+    pub agent_mod_ns: [u64; 24]
+    pub agent_active_ns: u64 = 0u64
+    pub copied_until_ns: u64 = 0u64
+    pub toast_text: str = ""
+    pub toast_until_ns: u64 = 0u64
+    pub logs: Vec<str> = []
+
+    // Pre-built zero-alloc UI widget models synced on mutations (0 heap allocs per warm frame).
+    pub ui_knobs: [KnobModel; 8]
+    pub ui_seq: SequencerModel
+    pub ui_keys: KeyboardModel
+    pub ui_scope: ScopeModel
+    pub ui_drawer: CodeDrawerModel
+    pub chord_text: str = "READY"
+    pub sample_rate_text: str = "48 kHz · 64 smp"
+    pub code_text: str = ""
+    pub code_lines: Vec<CodeLine> = []
+    pub last_lufs_bucket: i32 = -600i32
+    pub last_voices_cached: u32 = 0u32
+
+    // Host side-effect latches drained by the desktop runner after each update turn.
+    pub pending_haptic: bool = false
+    pub pending_clipboard: Option<str> = .None
+    pub pending_export_path: Option<str> = .None
+    pub quit_requested: bool = false
+    pub last_win_w: f32 = 1260.0
+    pub last_win_h: f32 = 960.0
+}
+
+/// Launch options shared between CLI parsing and desktop/headless runners.
+pub struct LaunchConfig {
+    pub demo: bool = false
+    pub headless_render: Option<str> = .None
+    pub headless_daemon: bool = false
+    pub motion_trace: bool = false
+    pub socket_path: Option<str> = .None
+    pub no_onboarding: bool = false
+    pub light_theme: bool = false
+}
+
+/// Appends a bounded diagnostic message to `state.logs`.
+pub fn AppState.push_log(mut state: AppState, entry: str) {
+    if state.logs.len() >= LOG_RING_CAP {
+        let trimmed: Vec<str> = []
+        for i in 1u64..state.logs.len() {
+            trimmed.push(state.logs[i].clone())
+        }
+        state.logs = trimmed
+    }
+    state.logs.push(entry.clone())
+}
+
+/// Sets a temporary status toast visible for `TOAST_DURATION_NS`.
+pub fn AppState.set_toast(mut state: AppState, text: str) {
+    state.toast_text = text.clone()
+    state.toast_until_ns = state.now_ns + TOAST_DURATION_NS
+}
+
+/// Returns the decaying `0.0..1.0` violet AI agent halo intensity for `id`.
+pub fn AppState.agent_halo_for(state: AppState, id: ParamId) -> f32 {
+    let ts = state.agent_mod_ns[param_index(id)]
+    if ts == 0u64 || state.now_ns < ts { return 0.0 }
+    let elapsed = state.now_ns - ts
+    if elapsed >= AI_HALO_DECAY_NS { return 0.0 }
+    let rem = (AI_HALO_DECAY_NS - elapsed).to_f32() / AI_HALO_DECAY_NS.to_f32()
+    ui.clamp01(rem)
+}
+
+/// Returns true while any AI agent modulation occurred within the active halo window.
+pub fn AppState.is_agent_active(state: AppState) -> bool {
+    if state.agent_active_ns == 0u64 || state.now_ns < state.agent_active_ns { return false }
+    state.now_ns - state.agent_active_ns < AI_HALO_DECAY_NS
+}
+
+/// Returns true when the runner should request continuous display frames (0 wakeups when idle!).
+pub fn AppState.needs_animation_frames(state: AppState) -> bool {
+    if state.sequencer.playing || state.telemetry.playing { return true }
+    if state.telemetry.active_voices > 0u32 { return true }
+    if state.user_notes != 0u32 || state.agent_notes != 0u32 { return true }
+    if state.is_agent_active() { return true }
+    if state.copied_until_ns > state.now_ns { return true }
+    if state.toast_until_ns > state.now_ns { return true }
+    false
+}
+
+/// Returns a copy of `state.sequencer.pattern` with muted lanes cleared for real-time audio.
+pub fn AppState.effective_pattern(state: AppState) -> SequencerPattern {
+    let pat = state.sequencer.pattern.clone()
+    if state.lane_muted[0u64] {
+        for i in 0u64..pat.kick.len() { pat.kick[i].active = false }
+    }
+    if state.lane_muted[1u64] {
+        for i in 0u64..pat.rim.len() { pat.rim[i].active = false }
+    }
+    if state.lane_muted[2u64] {
+        for i in 0u64..pat.clap.len() { pat.clap[i].active = false }
+    }
+    if state.lane_muted[3u64] {
+        for i in 0u64..pat.hat.len() { pat.hat[i].active = false }
+    }
+    if state.lane_muted[4u64] {
+        for i in 0u64..pat.synth.len() { pat.synth[i].active = false }
+    }
+    pat
+}
+
+priv fn range_text_for_octave(base_oct: i8) -> str {
+    match base_oct {
+        1i8 => "C1 - B2"
+        2i8 => "C2 - B3"
+        3i8 => "C3 - B4"
+        4i8 => "C4 - B5"
+        5i8 => "C5 - B6"
+        _ => "C6 - B7"
+    }
+}
+
+priv fn voices_text_for_count(n: u32) -> str {
+    match n {
+        0u32 => "0 VOICES"
+        1u32 => "1 VOICE"
+        2u32 => "2 VOICES"
+        3u32 => "3 VOICES"
+        4u32 => "4 VOICES"
+        5u32 => "5 VOICES"
+        6u32 => "6 VOICES"
+        7u32 => "7 VOICES"
+        8u32 => "8 VOICES"
+        9u32 => "9 VOICES"
+        10u32 => "10 VOICES"
+        11u32 => "11 VOICES"
+        12u32 => "12 VOICES"
+        _ => "16+ VOICES"
+    }
+}
+
+priv fn note_name_for_pc(pc: u8) -> str {
+    match pc % 12u8 {
+        0u8 => "C"
+        1u8 => "C#"
+        2u8 => "D"
+        3u8 => "Eb"
+        4u8 => "E"
+        5u8 => "F"
+        6u8 => "F#"
+        7u8 => "G"
+        8u8 => "Ab"
+        9u8 => "A"
+        10u8 => "Bb"
+        _ => "B"
+    }
+}
+
+priv fn detect_chord_label(mask: u32) -> str {
+    if mask == 0u32 { return "READY" }
+    let pcs: u16 = 0u16
+    let count: u8 = 0u8
+    let root: u8 = 255u8
+    for s in 0u8..24u8 {
+        if (mask & (1u32 << s.to_u32())) != 0u32 {
+            let pc = s % 12u8
+            if root == 255u8 { root = pc }
+            let bit = (1u32 << pc.to_u32()).to_u16()
+            if (pcs & bit) == 0u16 {
+                pcs = pcs | bit
+                count = count + 1u8
+            }
+        }
+    }
+    if root == 255u8 { return "READY" }
+    let rname = note_name_for_pc(root)
+    if count == 1u8 { return rname }
+    let has_min3 = (pcs & (1u32 << ((root + 3u8) % 12u8).to_u32()).to_u16()) != 0u16
+    let has_maj3 = (pcs & (1u32 << ((root + 4u8) % 12u8).to_u32()).to_u16()) != 0u16
+    let has_p5 = (pcs & (1u32 << ((root + 7u8) % 12u8).to_u32()).to_u16()) != 0u16
+    let has_min7 = (pcs & (1u32 << ((root + 10u8) % 12u8).to_u32()).to_u16()) != 0u16
+    let has_maj7 = (pcs & (1u32 << ((root + 11u8) % 12u8).to_u32()).to_u16()) != 0u16
+    let has_9 = (pcs & (1u32 << ((root + 2u8) % 12u8).to_u32()).to_u16()) != 0u16
+    if has_maj3 && has_maj7 && has_9 { return "${rname}maj9" }
+    if has_maj3 && has_maj7 { return "${rname}maj7" }
+    if has_min3 && has_min7 { return "${rname}min7" }
+    if has_maj3 && has_min7 { return "${rname}7" }
+    if has_maj3 && has_p5 { return "${rname}maj" }
+    if has_min3 && has_p5 { return "${rname}min" }
+    "${rname} chord"
+}
+
+priv fn step_level_from_drum(cell: DrumStep) -> u8 {
+    if !cell.active { 0u8 } else if cell.accent { 2u8 } else { 1u8 }
+}
+
+priv fn step_level_from_synth(cell: SynthStep) -> u8 {
+    if !cell.active { 0u8 } else if cell.accent { 2u8 } else { 1u8 }
+}
+
+/// Refreshes one cached knob widget model (`0..7`) for the currently selected `KnobBank`.
+pub fn AppState.sync_knob_slot(mut state: AppState, slot: u64) {
+    if slot >= 8u64 { return }
+    let pid = state.active_bank.params()[slot]
+    let spec = param_spec(pid)
+    state.ui_knobs[slot] = KnobModel {
+        id: slot.to_u16()
+        label: spec.label
+        value_text: state.params.format_value(pid)
+        value: state.params.normalized(pid)
+        default_value: param_to_normalized(pid, spec.default_val)
+        bipolar: param_is_bipolar(pid)
+        accent: param_accent(pid)
+        agent_pulse: state.agent_halo_for(pid)
+    }
+}
+
+/// Refreshes all 8 cached knob widget models for the currently selected `KnobBank`.
+pub fn AppState.sync_knob_texts(mut state: AppState) {
+    for i in 0u64..8u64 {
+        state.sync_knob_slot(i)
+    }
+}
+
+/// Updates decaying scalar AI halo and copied badge flags in place with zero heap allocations.
+pub fn AppState.sync_live_pulses(mut state: AppState) {
+    let bank_ids = state.active_bank.params()
+    for i in 0u64..8u64 {
+        state.ui_knobs[i].agent_pulse = state.agent_halo_for(bank_ids[i])
+    }
+    state.ui_scope.agent_active = state.is_agent_active()
+    state.ui_drawer.copied = state.copied_until_ns > state.now_ns
+}
+
+/// Refreshes the 5 UI sequencer lanes and BPM/swing/pattern badges from `state.sequencer`.
+pub fn AppState.sync_sequencer_cache(mut state: AppState) {
+    let pat = state.sequencer.pattern
+    let k_steps: [u8; 16] = [0u8; 16]
+    let s_steps: [u8; 16] = [0u8; 16]
+    let c_steps: [u8; 16] = [0u8; 16]
+    let h_steps: [u8; 16] = [0u8; 16]
+    let y_steps: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        if i < pat.kick.len() { k_steps[i] = step_level_from_drum(pat.kick[i]) }
+        if i < pat.rim.len() { s_steps[i] = step_level_from_drum(pat.rim[i]) }
+        if i < pat.clap.len() { c_steps[i] = step_level_from_drum(pat.clap[i]) }
+        if i < pat.hat.len() { h_steps[i] = step_level_from_drum(pat.hat[i]) }
+        if i < pat.synth.len() { y_steps[i] = step_level_from_synth(pat.synth[i]) }
+    }
+    let bpm_i = (pat.bpm + 0.5).to_i32()
+    let sw_i = (pat.swing_pct + 0.5).to_i32()
+    state.ui_seq = SequencerModel {
+        lanes: [
+            SequencerLane { name: "KICK", accent: .Crimson, steps: k_steps, muted: state.lane_muted[0u64] },
+            SequencerLane { name: "RIM", accent: .Amber, steps: s_steps, muted: state.lane_muted[1u64] },
+            SequencerLane { name: "CLAP", accent: .Violet, steps: c_steps, muted: state.lane_muted[2u64] },
+            SequencerLane { name: "HAT", accent: .Cyan, steps: h_steps, muted: state.lane_muted[3u64] },
+            SequencerLane { name: "SYNTH", accent: .Emerald, steps: y_steps, muted: state.lane_muted[4u64] },
+        ]
+        lane_count: 5u8
+        playing: state.sequencer.playing
+        current_step: (state.sequencer.current_step % SEQ_STEPS).to_u8()
+        bpm_text: "${bpm_i} BPM"
+        swing_text: "SWING ${sw_i}%"
+        pattern_text: "${pat.name} · 16"
+    }
+}
+
+/// Refreshes cached keyboard widget model and chord readout from current note bitmasks.
+pub fn AppState.sync_keyboard_cache(mut state: AppState) {
+    let chord = detect_chord_label(state.user_notes | state.agent_notes)
+    state.chord_text = chord.clone()
+    state.ui_keys = KeyboardModel {
+        base_octave: state.base_octave
+        user_notes: state.user_notes
+        agent_notes: state.agent_notes
+        chord_text: chord
+        range_text: range_text_for_octave(state.base_octave)
+        show_hints: true
+    }
+}
+
+/// Refreshes cached oscilloscope widget model and LUFS/voice labels from live telemetry.
+pub fn AppState.sync_telemetry_texts(mut state: AppState) {
+    state.ui_scope.samples = state.telemetry.scope
+    state.ui_scope.stems = state.telemetry.stems
+    state.ui_scope.peak_l = state.telemetry.peak_l
+    state.ui_scope.peak_r = state.telemetry.peak_r
+    state.ui_scope.rms_l = state.telemetry.rms_l
+    state.ui_scope.rms_r = state.telemetry.rms_r
+    state.ui_scope.agent_active = state.is_agent_active()
+    if state.telemetry.active_voices != state.last_voices_cached {
+        state.last_voices_cached = state.telemetry.active_voices
+        state.ui_scope.voices_text = voices_text_for_count(state.telemetry.active_voices)
+    }
+    let bucket = (state.telemetry.lufs_est * 10.0).to_i32()
+    if bucket != state.last_lufs_bucket {
+        state.last_lufs_bucket = bucket
+        let abs_b = if bucket < 0i32 { -bucket } else { bucket }
+        let whole = abs_b / 10i32
+        let frac = abs_b % 10i32
+        let sign = if bucket < 0i32 { "-" } else { "" }
+        state.ui_scope.lufs_text = "${sign}${whole}.${frac} LUFS"
+    }
+}
+
+priv fn line_number_two_digit(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn classify_code_line(raw: str) -> CodeLine {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("//") {
+        return code_line("", CodeSpan { kind: .Comment, text: raw.clone() })
+    }
+    if trimmed.starts_with("namespace ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("let ") {
+        let sp = (try raw.find(" ")).ok() ?? 0u64
+        if sp > 0u64 && sp < raw.len() {
+            let kw = raw[0u64..sp + 1u64].clone()
+            let rest = raw[sp + 1u64..raw.len()].clone()
+            if (try rest.find("\"")).ok() is .Some(q0) {
+                let before = rest[0u64..q0].clone()
+                let tail = rest[q0..rest.len()].clone()
+                return code_line(
+                    "",
+                    CodeSpan { kind: .Keyword, text: kw },
+                    CodeSpan { kind: .Plain, text: before },
+                    CodeSpan { kind: .StringLit, text: tail },
+                )
+            }
+            if (try rest.find("(")).ok() is .Some(p0) {
+                let sym = rest[0u64..p0].clone()
+                let tail = rest[p0..rest.len()].clone()
+                return code_line(
+                    "",
+                    CodeSpan { kind: .Keyword, text: kw },
+                    CodeSpan { kind: .Symbol, text: sym },
+                    CodeSpan { kind: .Plain, text: tail },
+                )
+            }
+            return code_line(
+                "",
+                CodeSpan { kind: .Keyword, text: kw },
+                CodeSpan { kind: .Plain, text: rest },
+            )
+        }
+    }
+    if (try raw.find(": ")).ok() is .Some(colon) {
+        let left = raw[0u64..colon + 2u64].clone()
+        let right = raw[colon + 2u64..raw.len()].clone()
+        let rtrim = right.trim()
+        let kind = if rtrim.starts_with("\"") {
+            CodeTokenKind.StringLit
+        } else if rtrim.starts_with(".") || rtrim.starts_with("audio.") {
+            CodeTokenKind.TypeName
+        } else {
+            CodeTokenKind.Number
+        }
+        return code_line(
+            "",
+            CodeSpan { kind: .Plain, text: left },
+            CodeSpan { kind, text: right },
+        )
+    }
+    code_line("", CodeSpan { kind: .Plain, text: raw.clone() })
+}
+
+/// Regenerates `state.code_text` from `generate_blood_code` and tokenizes it into `state.code_lines`.
+pub fn AppState.sync_code_cache(mut state: AppState) {
+    let code = generate_blood_code(state.params, state.sequencer.pattern)
+    state.code_text = code.clone()
+    let lines: Vec<CodeLine> = []
+    let n = code.len()
+    let start: u64 = 0u64
+    let line_no: u64 = 1u64
+    for i in 0u64..n {
+        if code.byte(i) == '\n' {
+            let raw = code[start..i].clone()
+            let parsed = classify_code_line(raw)
+            lines.push(CodeLine {
+                number_text: line_number_two_digit(line_no)
+                span_count: parsed.span_count
+                spans: parsed.spans
+            })
+            line_no = line_no + 1u64
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let raw = code[start..n].clone()
+        let parsed = classify_code_line(raw)
+        lines.push(CodeLine {
+            number_text: line_number_two_digit(line_no)
+            span_count: parsed.span_count
+            spans: parsed.spans
+        })
+    }
+    let count = lines.len()
+    state.code_lines = lines
+    state.ui_drawer = CodeDrawerModel {
+        open: state.code_open
+        title: "LIVE BLOOD SCORE"
+        file_hint: "${state.params.preset_name} · ${count} lines"
+        copied: state.copied_until_ns > state.now_ns
+        open_height: 136.0
+    }
+}
+
+/// Constructs an initial `AppState` configured for `config` (`--demo`, `--theme`, `--no-onboarding`).
+pub fn AppState.for_launch(config: LaunchConfig) -> AppState {
+    let preset0 = preset_at(0u64)
+    let pat0 = pattern_at(0u64)
+    let seq = SequencerState.new(pat0)
+    if config.demo {
+        seq.set_playing(true)
+        seq.current_step = 4u64
+    }
+    let theme = if config.light_theme { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let telem = if config.demo { AudioTelemetry.demo() } else { AudioTelemetry.silent() }
+    let user_mask: u32 = if config.demo {
+        keyboard_set_note(
+            keyboard_set_note(
+                keyboard_set_note(keyboard_set_note(0u32, 0u8, true), 4u8, true),
+                7u8,
+                true,
+            ),
+            11u8,
+            true,
+        )
+    } else {
+        0u32
+    }
+    let agent_mask: u32 = if config.demo {
+        keyboard_set_note(keyboard_set_note(0u32, 14u8, true), 18u8, true)
+    } else {
+        0u32
+    }
+    let demo_now: u64 = if config.demo { 1_000_000_000u64 } else { 0u64 }
+    let mod_ns: [u64; 24] = [0u64; 24]
+    if config.demo {
+        mod_ns[param_index(.CutoffHz)] = demo_now - 120_000_000u64
+    }
+
+    let st = AppState {
+        params: preset0.params
+        preset_index: 0u64
+        pattern_index: 0u64
+        sequencer: seq
+        lane_muted: [false; 5]
+        active_bank: .ToneFilter
+        knob_drag: KnobDrag.idle()
+        base_octave: 3i8
+        user_notes: user_mask
+        agent_notes: agent_mask
+        telemetry: telem
+        theme
+        code_open: true
+        onboarding_visible: !config.demo && !config.no_onboarding
+        demo_mode: config.demo
+        now_ns: demo_now
+        agent_mod_ns: mod_ns
+        agent_active_ns: if config.demo { demo_now - 120_000_000u64 } else { 0u64 }
+        ui_knobs: [
+            KnobModel { id: 0u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 1u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 2u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 3u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 4u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 5u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 6u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+            KnobModel { id: 7u16, label: "", value_text: "", value: 0.0, default_value: 0.0 },
+        ]
+        ui_seq: SequencerModel {
+            lanes: [
+                SequencerLane { name: "KICK", accent: .Crimson, steps: [0u8; 16] },
+                SequencerLane { name: "RIM", accent: .Amber, steps: [0u8; 16] },
+                SequencerLane { name: "CLAP", accent: .Violet, steps: [0u8; 16] },
+                SequencerLane { name: "HAT", accent: .Cyan, steps: [0u8; 16] },
+                SequencerLane { name: "SYNTH", accent: .Emerald, steps: [0u8; 16] },
+            ]
+        }
+        ui_keys: KeyboardModel {}
+        ui_scope: ScopeModel {
+            samples: [0.0; 49]
+            stems: [0.0; 6]
+        }
+        ui_drawer: CodeDrawerModel { open_height: 136.0 }
+        last_lufs_bucket: -9999i32
+        last_voices_cached: 9999u32
+    }
+    st.sync_knob_texts()
+    st.sync_sequencer_cache()
+    st.sync_keyboard_cache()
+    st.sync_telemetry_texts()
+    st.sync_code_cache()
+    st.push_log("Pulse ${preset0.name} ready (${st.params.engine.label()})")
+    st
+}

@@ -85,7 +85,7 @@ pub fn draw_sequencer_matrix<Msg>(
         // Top transport & status strip.
         v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
             v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
-                v.system_symbol("sym", "square.grid.4x4.fill", 14.0, 12.0, 2u8, ui.IconTint.Color { color: pal.accent_crimson })
+                v.system_symbol("sym", "square.grid.3x3.fill", 14.0, 12.0, 2u8, ui.IconTint.Color { color: pal.accent_crimson })
                 let title_st = v.style(ui.Style {
                     color: .Some(pal.text_secondary)
                     font: font_section()
@@ -222,7 +222,11 @@ pub fn draw_sequencer_matrix<Msg>(
                                     pal.pill_hover
                                 }
                                 let pad_rim = if is_head {
-                                    ui.Color.from_rgb(0xFFFFFFu32, if pal.dark { 0.88 } else { 0.95 })
+                                    if pal.dark {
+                                        ui.Color.from_rgb(0xFFFFFFu32, 0.88)
+                                    } else {
+                                        pal.accent_cyan
+                                    }
                                 } else if accented {
                                     ui.Color.from_rgb(0xFFFFFFu32, if pal.dark { 0.48 } else { 0.36 })
                                 } else if active {

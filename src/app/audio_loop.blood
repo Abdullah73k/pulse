@@ -1,0 +1,224 @@
+/// Background real-time audio pump running `SynthEngine` at 48 kHz stereo into `AudioService`,
+/// communicating with the UI thread exclusively via bounded non-blocking channels and try-mutex telemetry.
+namespace pulse
+
+priv const AUDIO_BLOCK_FRAMES: u64 = 256u64
+priv const AUDIO_RING_LOW_WATER: u32 = 1024u32
+priv const AUDIO_TELEMETRY_EVERY_BLOCKS: u32 = 3u32
+
+/// Commands sent from the UI/control thread to the background `SynthEngine` audio pump.
+pub enum SynthCmd {
+    SetParam { id: ParamId, value: f32 }
+    SetParams { params: SynthParams }
+    SetEngine { kind: EngineKind }
+    LoadPreset { name: str }
+    LoadPattern { pattern: SequencerPattern }
+    SetPlaying { playing: bool }
+    SetBpm { bpm: f32 }
+    SetSwing { swing_pct: f32 }
+    SetDrumStep { lane: DrumLane, step: u8, active: bool, accent: bool, velocity: f32 }
+    SetSynthStep { step: u8, active: bool, degree: u8, octave: i32, accent: bool, velocity: f32 }
+    NoteOn { midi: u8, velocity: f32 }
+    NoteOff { midi: u8 }
+    AllNotesOff
+    Shutdown
+}
+
+/// Non-blocking linear handle shared between the UI thread and the background audio worker.
+/// Must be released via `AudioBridge.close(move bridge)` after joining the audio task.
+pub linear struct AudioBridge {
+    pub cmd_ch: std.sync.Channel<SynthCmd>
+    pub telemetry: std.sync.Shared<std.sync.Mutex<AudioTelemetry>>
+}
+
+/// Allocates a new `AudioBridge` initialized with `initial_telemetry`.
+pub fn AudioBridge.new(initial_telemetry: AudioTelemetry) -> AudioBridge {
+    AudioBridge {
+        cmd_ch: std.sync.Channel.new<SynthCmd>(128u64)
+        telemetry: std.sync.Shared.new_mutex<AudioTelemetry>(initial_telemetry.clone())
+    }
+}
+
+/// Enqueues `cmd` without blocking the UI thread; returns false only if the queue is full/closed.
+pub fn AudioBridge.send(bridge: AudioBridge, move cmd: SynthCmd) -> bool {
+    bridge.cmd_ch.try_send(move cmd) is .Ok(())
+}
+
+/// Closes and releases the command channel and shared telemetry mutex after the audio worker exits.
+pub fn AudioBridge.close(move bridge: AudioBridge) {
+    let AudioBridge { cmd_ch, telemetry } = move bridge
+    cmd_ch.close()
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Shared.release_mutex_with(move telemetry) { move _t => () }
+}
+
+/// Reads the latest `AudioTelemetry` without blocking; returns `.None` if the audio thread holds the lock.
+pub fn AudioBridge.read_telemetry(bridge: AudioBridge) -> Option<AudioTelemetry> {
+    bridge.telemetry.try_with_mutex() { t =>
+        AudioTelemetry {
+            scope: t.scope
+            stems: t.stems
+            peak_l: t.peak_l
+            peak_r: t.peak_r
+            rms_l: t.rms_l
+            rms_r: t.rms_r
+            active_voices: t.active_voices
+            current_step: t.current_step
+            playing: t.playing
+            lufs_est: t.lufs_est
+            underruns: t.underruns
+            sample_rate: t.sample_rate
+        }
+    }
+}
+
+/// Applies one `SynthCmd` to `engine`; returns `false` when `SynthCmd.Shutdown` is received.
+pub fn apply_synth_cmd(mut engine: SynthEngine, move cmd: SynthCmd) -> bool {
+    match move cmd {
+        .SetParam { id, value } => engine.set_param(id, value)
+        .SetParams { params } => engine.set_params(params)
+        .SetEngine { kind } => engine.set_engine(kind)
+        .LoadPreset { name } => { let _ = engine.load_preset(name) }
+        .LoadPattern { pattern } => engine.load_pattern(pattern)
+        .SetPlaying { playing } => engine.set_playing(playing)
+        .SetBpm { bpm } => engine.sequencer.set_bpm(bpm)
+        .SetSwing { swing_pct } => engine.sequencer.set_swing(swing_pct)
+        .SetDrumStep { lane, step, active, accent, velocity } => {
+            engine.sequencer.set_drum_step(
+                lane,
+                step.to_u64(),
+                DrumStep { active, velocity, accent },
+            )
+        }
+        .SetSynthStep { step, active, degree, octave, accent, velocity } => {
+            engine.sequencer.set_synth_step(
+                step.to_u64(),
+                SynthStep { active, degree, octave, velocity, accent, gate_steps: 1u8 },
+            )
+        }
+        .NoteOn { midi, velocity } => engine.note_on(midi.to_f32(), velocity)
+        .NoteOff { midi } => engine.note_off(midi.to_f32())
+        .AllNotesOff => engine.all_notes_off()
+        .Shutdown => return false
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn downsample_scope_256_to_49(raw: [f32; 256], mut out: [f32; 49]) {
+    for i in 0u64..SCOPE_SAMPLE_COUNT {
+        let src_ix = (i * 255u64) / SCOPE_SEGMENTS
+        out[i] = raw[src_ix]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn estimate_lufs_from_rms(rms_l: f32, rms_r: f32) -> f32 {
+    let energy = 0.5 * (rms_l * rms_l + rms_r * rms_r)
+    if energy <= 0.0000001 {
+        return -60.0
+    }
+    let db = 10.0 * (std.f32.ln(energy) / 2.3025851) - 0.691
+    if db < -60.0 {
+        -60.0
+    } else if db > 0.0 {
+        0.0
+    } else {
+        db
+    }
+}
+
+priv fn publish_telemetry(
+    engine: SynthEngine,
+    mut scope_raw: [f32; 256],
+    mut scope_49: [f32; 49],
+    underruns: u64,
+    sample_rate: u32,
+    shared: std.sync.Shared<std.sync.Mutex<AudioTelemetry>>,
+) {
+    let _ = engine.copy_scope_into(mut scope_raw)
+    downsample_scope_256_to_49(scope_raw, mut scope_49)
+    let m = engine.meters()
+    let lufs = estimate_lufs_from_rms(m.rms_l, m.rms_r)
+    let _ = shared.try_with_mutex() { mut dst =>
+        dst.scope = scope_49
+        dst.stems = m.stem_levels()
+        dst.peak_l = m.peak_l
+        dst.peak_r = m.peak_r
+        dst.rms_l = m.rms_l
+        dst.rms_r = m.rms_r
+        dst.active_voices = m.active_voices
+        dst.current_step = m.current_step
+        dst.playing = m.playing
+        dst.lufs_est = lufs
+        dst.underruns = underruns
+        dst.sample_rate = sample_rate
+    }
+}
+
+/// Runs the dedicated background stereo synth pump until `SynthCmd.Shutdown` is received.
+pub fn run_audio_pump(
+    cmd_ch: std.sync.Channel<SynthCmd>,
+    telemetry: std.sync.Shared<std.sync.Mutex<AudioTelemetry>>,
+    initial_params: SynthParams,
+    initial_pattern: SequencerPattern,
+    initial_playing: bool,
+) needs { AudioService, std.sys.Clock } {
+    AudioService.set_realtime_qos()
+    let engine = SynthEngine.new(0x5075_6C73u64)
+    engine.set_params(initial_params)
+    engine.load_pattern(initial_pattern)
+    engine.set_playing(initial_playing)
+
+    let stream = AudioService.open(pulse_audio.DEFAULT_SAMPLE_RATE, pulse_audio.DEFAULT_RING_FRAMES)
+    let sr: u32 = match stream {
+        .Some(id) => {
+            let actual = AudioService.sample_rate(id)
+            if actual > 0u32 { actual } else { pulse_audio.DEFAULT_SAMPLE_RATE }
+        }
+        .None => pulse_audio.DEFAULT_SAMPLE_RATE
+    }
+    defer {
+        if stream is .Some(id) {
+            AudioService.close(id)
+        }
+    }
+
+    let block: [f32; 512] = [0.0; 512]
+    let scope_raw: [f32; 256] = [0.0; 256]
+    let scope_49: [f32; 49] = [0.0; 49]
+    let blocks_since_pub: u32 = 0u32
+    let running = true
+
+    while running {
+        while cmd_ch.try_recv() is .Ok(cmd) {
+            if !apply_synth_cmd(mut engine, move cmd) {
+                running = false
+                break
+            }
+        }
+        if !running { break }
+
+        let should_render = match stream {
+            .Some(id) => AudioService.buffered_frames(id) < AUDIO_RING_LOW_WATER
+            .None => engine.sequencer.playing || engine.active_voices() > 0u64
+        }
+        if should_render {
+            engine.render_block(mut block, AUDIO_BLOCK_FRAMES)
+            if stream is .Some(id) {
+                let _ = AudioService.write_interleaved(id, block, AUDIO_BLOCK_FRAMES.to_u32())
+            }
+            blocks_since_pub = blocks_since_pub + 1u32
+            if blocks_since_pub >= AUDIO_TELEMETRY_EVERY_BLOCKS {
+                blocks_since_pub = 0u32
+                let ur: u64 = match stream {
+                    .Some(id) => AudioService.underruns(id)
+                    .None => 0u64
+                }
+                publish_telemetry(engine, mut scope_raw, mut scope_49, ur, sr, telemetry)
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}

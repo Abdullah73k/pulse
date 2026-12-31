@@ -157,7 +157,7 @@ pub fn studio_palette(theme: ui.tokens.Theme) -> StudioPalette {
             text_primary: ui.Color.from_rgb(0x141923u32, 1.0)
             text_secondary: ui.Color.from_rgb(0x3B4559u32, 1.0)
             text_muted: ui.Color.from_rgb(0x5B667Cu32, 1.0)
-            accent_crimson: ui.Color.from_rgb(0xD42A42u32, 1.0)
+            accent_crimson: ui.Color.from_rgb(0xB41C34u32, 1.0)
             accent_cyan: ui.Color.from_rgb(0x0277BDu32, 1.0)
             accent_amber: ui.Color.from_rgb(0xB86200u32, 1.0)
             accent_violet: ui.Color.from_rgb(0x6D3CD6u32, 1.0)
