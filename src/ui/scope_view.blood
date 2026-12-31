@@ -1,0 +1,287 @@
+/// Real-time glowing Apple Liquid Glass oscilloscope, 6-band stem level meters, and master
+/// stereo peak/RMS readout strictly obeying `pkg/ui` canvas stroke (<= 256) and tri (<= 128) caps.
+namespace pulse
+
+pub const SCOPE_SEGMENTS: u64 = 48u64
+pub const SCOPE_SAMPLE_COUNT: u64 = 49u64
+pub const SCOPE_EXPECTED_STROKES: u64 = 102u64
+pub const SCOPE_EXPECTED_TRIS: u64 = 96u64
+
+/// Pure view model for the oscilloscope + 6-stem meter + stereo master strip.
+pub struct ScopeModel {
+    pub samples: [f32; 49]
+    pub stems: [f32; 6]
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub lufs_text: str = "-11.4 LUFS"
+    pub voices_text: str = "6 VOICES"
+    pub accent: StudioAccent = StudioAccent.Cyan
+    pub agent_active: bool = false
+}
+
+/// Generates a rich harmonic showcase waveform (`49` points in `-1.0..1.0`) for previews and tests.
+pub fn scope_demo_wave(phase: f32) -> [f32; 49] {
+    let out: [f32; 49] = [0.0; 49]
+    for i in 0u64..SCOPE_SAMPLE_COUNT {
+        let t = i.to_f32() / SCOPE_SEGMENTS.to_f32()
+        let env = 0.30 + 0.70 * std.f32.sin(t * 3.14159265)
+        let w1 = std.f32.sin((t * 2.0 * motion.TAU) + phase) * 0.62
+        let w2 = std.f32.sin((t * 4.0 * motion.TAU) + phase * 1.7) * 0.24
+        let w3 = std.f32.cos((t * 7.0 * motion.TAU) - phase * 0.9) * 0.14
+        out[i] = ui.clamp01(((w1 + w2 + w3) * env) * 0.5 + 0.5) * 2.0 - 1.0
+    }
+    out
+}
+
+/// Paints the glowing oscilloscope graticule, Gouraud under-curve gradient fill (96 tris), soft
+/// ambient glow trace (48 strokes), and crisp core trace (48 strokes) into `c` with 0 dropped.
+pub fn paint_scope_canvas(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    model: ScopeModel,
+    theme: ui.tokens.Theme,
+) {
+    let pal = studio_palette(theme)
+    let acc = accent_color(pal, model.accent)
+    let pad_x: f32 = 8.0
+    let pad_y: f32 = 10.0
+    let plot_w = if w - pad_x * 2.0 > 20.0 { w - pad_x * 2.0 } else { 20.0 }
+    let plot_h = if h - pad_y * 2.0 > 20.0 { h - pad_y * 2.0 } else { 20.0 }
+    let mid_y = pad_y + plot_h * 0.5
+    let amp = plot_h * 0.44
+
+    // 6 subtle acoustic graticule lines (3 horizontal + 3 vertical).
+    let grid_dim = pal.text_muted.with_alpha(if pal.dark { 0.14 } else { 0.18 })
+    let grid_axis = pal.text_muted.with_alpha(if pal.dark { 0.26 } else { 0.30 })
+    c.line(
+        ui.canvas.Pt.new(pad_x, pad_y + plot_h * 0.25),
+        ui.canvas.Pt.new(pad_x + plot_w, pad_y + plot_h * 0.25),
+        ui.canvas.StrokeStyle { width: 1.0, ink: grid_dim },
+    )
+    c.line(
+        ui.canvas.Pt.new(pad_x, mid_y),
+        ui.canvas.Pt.new(pad_x + plot_w, mid_y),
+        ui.canvas.StrokeStyle { width: 1.0, ink: grid_axis },
+    )
+    c.line(
+        ui.canvas.Pt.new(pad_x, pad_y + plot_h * 0.75),
+        ui.canvas.Pt.new(pad_x + plot_w, pad_y + plot_h * 0.75),
+        ui.canvas.StrokeStyle { width: 1.0, ink: grid_dim },
+    )
+    for gi in 1u64..4u64 {
+        let gx = pad_x + plot_w * (gi.to_f32() * 0.25)
+        c.line(
+            ui.canvas.Pt.new(gx, pad_y),
+            ui.canvas.Pt.new(gx, pad_y + plot_h),
+            ui.canvas.StrokeStyle { width: 1.0, ink: grid_dim },
+        )
+    }
+
+    let fill_top = if model.agent_active {
+        ui.Color.over_srgb(acc, pal.accent_violet, 0.35).with_alpha(if pal.dark { 0.24 } else { 0.20 })
+    } else {
+        acc.with_alpha(if pal.dark { 0.24 } else { 0.18 })
+    }
+    let fill_zero = acc.with_alpha(0.0)
+    let glow_ink = if model.agent_active {
+        pal.accent_violet.with_alpha(if pal.dark { 0.28 } else { 0.22 })
+    } else {
+        acc.with_alpha(if pal.dark { 0.28 } else { 0.20 })
+    }
+    let core_ink = if pal.dark {
+        ui.Color.over_srgb(acc, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.24)
+    } else {
+        acc
+    }
+
+    // 48 segments: 96 Gouraud triangles + 48 glow strokes + 48 crisp core strokes = 102 strokes total.
+    for i in 0u64..SCOPE_SEGMENTS {
+        let t0 = i.to_f32() / SCOPE_SEGMENTS.to_f32()
+        let t1 = (i + 1u64).to_f32() / SCOPE_SEGMENTS.to_f32()
+        let s0 = clamp_signed(model.samples[i])
+        let s1 = clamp_signed(model.samples[i + 1u64])
+        let x0 = pad_x + t0 * plot_w
+        let x1 = pad_x + t1 * plot_w
+        let y0 = mid_y - s0 * amp
+        let y1 = mid_y - s1 * amp
+        let p0 = ui.canvas.Pt.new(x0, y0)
+        let p1 = ui.canvas.Pt.new(x1, y1)
+        let b0 = ui.canvas.Pt.new(x0, mid_y)
+        let b1 = ui.canvas.Pt.new(x1, mid_y)
+
+        c.tri(p0, p1, b1, fill_top, fill_top, fill_zero, 0u32)
+        c.tri(p0, b1, b0, fill_top, fill_zero, fill_zero, 0u32)
+        c.line(p0, p1, ui.canvas.StrokeStyle { width: 6.4, ink: glow_ink })
+        c.line(p0, p1, ui.canvas.StrokeStyle { width: 2.0, ink: core_ink })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_signed(v: f32) -> f32 {
+    if v < -1.0 {
+        -1.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stem_label(ix: u64) -> str {
+    match ix {
+        0u64 => "ANA"
+        1u64 => "FM"
+        2u64 => "DRM"
+        3u64 => "BAS"
+        4u64 => "FX"
+        _ => "MST"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meter_level_color(pal: StudioPalette, level: f32) -> ui.Color {
+    if level >= 0.88 {
+        pal.accent_crimson
+    } else if level >= 0.68 {
+        pal.accent_amber
+    } else {
+        pal.accent_emerald
+    }
+}
+
+priv fn draw_stereo_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    ch_label: str,
+    rms: f32,
+    peak: f32,
+    pal: StudioPalette,
+) {
+    let lbl_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: font_readout(9.5, .Left)
+        text_trim: .Cap
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(pal.well_bg)
+        border: .Some(pal.border_subtle)
+        border_w: 0.65
+        corners: .Capsule
+        pad: ui.Insets.all(2.0)
+    })
+    let fill_w = ui.clamp01(rms) * 144.0
+    let fill_col = meter_level_color(pal, peak)
+    let fill_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: pal.accent_emerald
+            to: fill_col
+            vertical: false
+            rim_alpha: 0.0
+        })
+        corners: .Capsule
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 12.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.text("ch", ch_label, lbl_st)
+        v.row("track", ui.Box { style: track_st, w: .Fixed { pt: 148.0 }, h: .Fixed { pt: 9.0 }, align: .Center }) { mut v =>
+            if fill_w > 1.5 {
+                v.rect("bar", ui.Box { style: fill_st, w: .Fixed { pt: fill_w }, h: .Fill })
+            }
+        }
+    }
+}
+
+/// Renders the glowing oscilloscope, 6-band stem level meters (`ANA/FM/DRM/BAS/FX/MST`),
+/// and stereo L/R master meter bar inside a Liquid Glass card.
+pub fn draw_scope_panel<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: ScopeModel,
+    theme: ui.tokens.Theme,
+    scope_w: f32,
+    scope_h: f32,
+) {
+    let pal = studio_palette(theme)
+    let cw = if scope_w < 160.0 { 160.0 } else { scope_w }
+    let ch = if scope_h < 78.0 { 78.0 } else { scope_h }
+    let bar_h: f32 = 46.0
+
+    glass_card(mut v, key, theme, .Hug, .Fill, SPACE_MD, SPACE_SM) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("sym", "waveform.path.ecg", 14.0, 12.0, 2u8, ui.IconTint.Color { color: pal.accent_cyan })
+                let title_st = v.style(ui.Style {
+                    color: .Some(pal.text_secondary)
+                    font: font_section()
+                    text_trim: .Cap
+                })
+                v.text("title", "OSCILLOSCOPE", title_st)
+            }
+            v.row("badges", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_badge(mut v, "voices", model.voices_text, theme, .Emerald, false)
+                glass_badge(mut v, "lufs", model.lufs_text, theme, .Cyan, true)
+            }
+        }
+
+        // Recessed oscilloscope well.
+        glass_well(mut v, "wave_well", theme, .Fixed { pt: cw + 8.0 }, .Fixed { pt: ch + 8.0 }, 4.0, 0.0) { mut v =>
+            v.canvas_static("wave", ui.Size.new(cw, ch)) { mut c =>
+                paint_scope_canvas(mut c, cw, ch, model, theme)
+            }
+        }
+
+        // Bottom metering strip: 6-band stem meters + L/R master stereo bars.
+        v.row("meters", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("stems", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 4.0 }) { mut v =>
+                let track_st = v.style(ui.Style {
+                    bg: .Some(pal.well_bg)
+                    border: .Some(pal.border_subtle)
+                    border_w: 0.65
+                    corners: .Capsule
+                    pad: ui.Insets.all(2.0)
+                })
+                let lbl_st = v.style(ui.Style {
+                    color: .Some(pal.text_secondary)
+                    font: font_readout(8.5, .Center)
+                    text_trim: .Cap
+                })
+                for si in 0u64..6u64 {
+                    let lvl = ui.clamp01(model.stems[si])
+                    let lit_h = lvl * (bar_h - 4.0)
+                    let top_col = meter_level_color(pal, lvl)
+                    let bar_st = v.style(ui.Style {
+                        gradient: .Some(ui.Gradient {
+                            from: top_col
+                            to: pal.accent_emerald
+                            vertical: true
+                            rim_alpha: 0.0
+                        })
+                        corners: .Capsule
+                    })
+                    v.col_at("st", si, ui.Box { w: .Fixed { pt: 28.0 }, h: .Hug, align: .Center, gap: SPACE_XS }) { mut v =>
+                        v.col("tr", ui.Box { style: track_st, w: .Fixed { pt: 10.0 }, h: .Fixed { pt: bar_h }, align: .Center, justify: .End }) { mut v =>
+                            if lit_h > 1.5 {
+                                v.rect("fill", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: lit_h } })
+                            }
+                        }
+                        v.text("nm", stem_label(si), lbl_st)
+                    }
+                }
+            }
+
+            v.col("master", ui.Box { w: .Fixed { pt: 168.0 }, h: .Hug, gap: 6.0 }) { mut v =>
+                let mst_st = v.style(ui.Style {
+                    color: .Some(pal.text_secondary)
+                    font: font_section()
+                    text_trim: .Cap
+                })
+                v.text("mst_lbl", "MASTER OUT", mst_st)
+                draw_stereo_bar(mut v, "ch_l", "L", model.rms_l, model.peak_l, pal)
+                draw_stereo_bar(mut v, "ch_r", "R", model.rms_r, model.peak_r, pal)
+            }
+        }
+    }
+}

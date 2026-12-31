@@ -1,0 +1,357 @@
+/// 2-octave playable Apple Liquid Glass piano keyboard with sculpted obsidian black keys,
+/// proportional Steinway grid geometry, cyan user press glow, violet AI agent note glow,
+/// and instant press-on / release-off MIDI triggering.
+namespace pulse
+
+priv const WHITE_OFFSETS: [u8; 14] = [
+    0u8, 2u8, 4u8, 5u8, 7u8, 9u8, 11u8,
+    12u8, 14u8, 16u8, 17u8, 19u8, 21u8, 23u8,
+]
+
+priv const BLACK_SLOTS: [u8; 21] = [
+    255u8, 1u8, 255u8, 3u8, 255u8, 6u8, 255u8, 8u8, 255u8, 10u8, 255u8,
+    13u8, 255u8, 15u8, 255u8, 18u8, 255u8, 20u8, 255u8, 22u8, 255u8,
+]
+
+priv const WHITE_TRACKS: [ui.GridTrack; 14] = [
+    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+]
+
+priv const BLACK_TRACKS: [ui.GridTrack; 21] = [
+    ui.GridTrack.Fr { n: 0.68 },
+    ui.GridTrack.Fr { n: 0.64 }, ui.GridTrack.Fr { n: 0.36 }, ui.GridTrack.Fr { n: 0.64 },
+    ui.GridTrack.Fr { n: 1.36 },
+    ui.GridTrack.Fr { n: 0.64 }, ui.GridTrack.Fr { n: 0.36 }, ui.GridTrack.Fr { n: 0.64 },
+    ui.GridTrack.Fr { n: 0.36 }, ui.GridTrack.Fr { n: 0.64 },
+    ui.GridTrack.Fr { n: 1.36 },
+    ui.GridTrack.Fr { n: 0.64 }, ui.GridTrack.Fr { n: 0.36 }, ui.GridTrack.Fr { n: 0.64 },
+    ui.GridTrack.Fr { n: 1.36 },
+    ui.GridTrack.Fr { n: 0.64 }, ui.GridTrack.Fr { n: 0.36 }, ui.GridTrack.Fr { n: 0.64 },
+    ui.GridTrack.Fr { n: 0.36 }, ui.GridTrack.Fr { n: 0.64 },
+    ui.GridTrack.Fr { n: 0.68 },
+]
+
+/// Actions emitted by `draw_keyboard`.
+@derive(Copy, Eq, Show)
+pub enum KeyboardAction {
+    NoteDown { midi: u8 }
+    NoteUp { midi: u8 }
+    OctaveDown
+    OctaveUp
+}
+
+/// Pure view model for the 2-octave Liquid Glass keyboard (`user_notes` and `agent_notes` are
+/// 24-bit semitone masks relative to `base_octave` C).
+pub struct KeyboardModel {
+    pub base_octave: i8 = 3i8
+    pub user_notes: u32 = 0u32
+    pub agent_notes: u32 = 0u32
+    pub chord_text: str = "Cmaj9"
+    pub range_text: str = "C3 – B4"
+    pub show_hints: bool = true
+}
+
+/// Computes the clamped MIDI note number (`0..=127`) for `semitone` above `base_octave` C.
+pub fn keyboard_midi_for_offset(base_octave: i8, semitone: u8) -> u8 {
+    let raw = (base_octave.to_i32() + 1) * 12 + semitone.to_i32()
+    if raw < 0 {
+        0u8
+    } else if raw > 127 {
+        127u8
+    } else {
+        raw.to_u8()
+    }
+}
+
+/// Returns true when bit `semitone` (`0..23`) is active in `mask`.
+pub fn keyboard_note_active(mask: u32, semitone: u8) -> bool {
+    if semitone >= 24u8 {
+        false
+    } else {
+        (mask & (1u32 << semitone.to_u32())) != 0u32
+    }
+}
+
+/// Returns a 24-bit note mask with `semitone` toggled on (`active = true`) or off (`false`).
+pub fn keyboard_set_note(mask: u32, semitone: u8, active: bool) -> u32 {
+    if semitone >= 24u8 {
+        return mask
+    }
+    let bit = 1u32 << semitone.to_u32()
+    if active { mask | bit } else { mask & (bit ^ 0xFFFFFFFFu32) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn piano_key_mask() -> ui.InputMask {
+    ui.InputMask.of(.Down).with(.Up).with(.Cancel)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn white_key_hint(ix: u64) -> str {
+    match ix {
+        0u64 => "C"
+        1u64 => "D"
+        2u64 => "E"
+        3u64 => "F"
+        4u64 => "G"
+        5u64 => "A"
+        6u64 => "B"
+        7u64 => "C'"
+        8u64 => "D'"
+        9u64 => "E'"
+        10u64 => "F'"
+        11u64 => "G'"
+        12u64 => "A'"
+        _ => "B'"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn white_key_shortcut(ix: u64) -> str {
+    match ix {
+        0u64 => "Z"
+        1u64 => "X"
+        2u64 => "C"
+        3u64 => "V"
+        4u64 => "B"
+        5u64 => "N"
+        6u64 => "M"
+        7u64 => "Q"
+        8u64 => "W"
+        9u64 => "E"
+        10u64 => "R"
+        11u64 => "T"
+        12u64 => "Y"
+        _ => "U"
+    }
+}
+
+/// Renders the 2-octave playable Apple Liquid Glass keyboard inside a glass studio card.
+pub fn draw_keyboard<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: KeyboardModel,
+    theme: ui.tokens.Theme,
+    map: fn(KeyboardAction) -> Msg,
+) {
+    let pal = studio_palette(theme)
+    let agent_playing = model.agent_notes != 0u32
+    let chord_accent = if agent_playing { StudioAccent.Violet } else { StudioAccent.Cyan }
+
+    glass_card(mut v, key, theme, .Fill, .Hug, 12.0, 8.0) { mut v =>
+        // Compact header with octave shift buttons and live chord badge.
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("lead", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                v.system_symbol("sym", "pianokeys", 14.0, 12.0, 2u8, ui.IconTint.Color { color: pal.accent_cyan })
+                let title_st = v.style(ui.Style {
+                    color: .Some(pal.text_secondary)
+                    font: font_section()
+                    text_trim: .Cap
+                })
+                v.text("title", "KEYBOARD", title_st)
+                if !model.chord_text.is_empty() {
+                    glass_badge(mut v, "chord", model.chord_text, theme, chord_accent, true)
+                }
+            }
+            v.row("oct", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_button(
+                    mut v,
+                    "oct_dn",
+                    "Oct -",
+                    GlassButtonStyle { symbol: "chevron.left", accent: .Cyan },
+                    theme,
+                    map(KeyboardAction.OctaveDown),
+                )
+                glass_badge(mut v, "range", model.range_text, theme, .Cyan, false)
+                glass_button(
+                    mut v,
+                    "oct_up",
+                    "Oct +",
+                    GlassButtonStyle { symbol: "chevron.right", accent: .Cyan },
+                    theme,
+                    map(KeyboardAction.OctaveUp),
+                )
+            }
+        }
+
+        // Playable 2-octave Liquid Glass keybed (white keys + overlaid obsidian black keys).
+        v.stack("bed", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 } }) { mut v =>
+            // White keys layer.
+            v.grid("whites", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, WHITE_TRACKS) { mut v =>
+                for wi in 0u64..14u64 {
+                    let semi = WHITE_OFFSETS[wi]
+                    let midi = keyboard_midi_for_offset(model.base_octave, semi)
+                    let is_user = keyboard_note_active(model.user_notes, semi)
+                    let is_agent = keyboard_note_active(model.agent_notes, semi)
+
+                    let top_col = if is_agent {
+                        pal.accent_violet.with_alpha(if pal.dark { 0.85 } else { 0.72 })
+                    } else if is_user {
+                        pal.accent_cyan.with_alpha(if pal.dark { 0.86 } else { 0.72 })
+                    } else {
+                        pal.key_white
+                    }
+                    let bot_col = if is_agent {
+                        pal.accent_violet.with_alpha(if pal.dark { 0.56 } else { 0.44 })
+                    } else if is_user {
+                        pal.accent_cyan.with_alpha(if pal.dark { 0.56 } else { 0.44 })
+                    } else if pal.dark {
+                        ui.Color.from_rgb(0xC5CFE0u32, 0.90)
+                    } else {
+                        ui.Color.from_rgb(0xE8EEF7u32, 0.96)
+                    }
+                    let rim_col = if is_agent {
+                        pal.accent_violet
+                    } else if is_user {
+                        pal.accent_cyan
+                    } else {
+                        pal.border_subtle
+                    }
+                    let key_st = v.style(ui.Style {
+                        gradient: .Some(ui.Gradient {
+                            from: top_col
+                            to: bot_col
+                            vertical: true
+                            rim_alpha: 0.0
+                        })
+                        border: .Some(rim_col)
+                        border_w: if is_user || is_agent { 1.15 } else { 0.65 }
+                        corners: .Rounded
+                        radii: .Some(ui.CornerRadii.new(3.0, 3.0, 7.0, 7.0))
+                        pad: ui.Insets.xy(2.0, 6.0)
+                    })
+                    let note_ink = if is_user || is_agent {
+                        ui.Color.from_rgb(0x060911u32, 1.0)
+                    } else {
+                        ui.Color.from_rgb(0x161D2Cu32, 1.0)
+                    }
+                    let hint_ink = if is_user || is_agent {
+                        ui.Color.from_rgb(0x090E18u32, 1.0)
+                    } else {
+                        ui.Color.from_rgb(0x283246u32, 1.0)
+                    }
+                    let note_st = v.style(ui.Style {
+                        color: .Some(note_ink)
+                        font: font_readout(9.5, .Center)
+                        text_trim: .Cap
+                    })
+                    let hint_st = v.style(ui.Style {
+                        color: .Some(hint_ink)
+                        font: font_readout(8.5, .Center)
+                        text_trim: .Cap
+                    })
+
+                    v.col_at("w", wi, ui.Box { style: key_st, w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 2.0 }) { mut v =>
+                        if model.show_hints {
+                            v.text("k", white_key_shortcut(wi), hint_st)
+                        }
+                        v.text("n", white_key_hint(wi), note_st)
+                    }
+                    v.on_input_masked(piano_key_mask()) { move e: ui.InputEvent =>
+                        match e.kind {
+                            .Down { button, .. } => {
+                                if button is ui.Button.Left {
+                                    ui.Reply.Send(map(KeyboardAction.NoteDown { midi }))
+                                } else {
+                                    ui.Reply.Pass
+                                }
+                            }
+                            .Up { button } => {
+                                if button is ui.Button.Left {
+                                    ui.Reply.Send(map(KeyboardAction.NoteUp { midi }))
+                                } else {
+                                    ui.Reply.Pass
+                                }
+                            }
+                            .Cancel => ui.Reply.Send(map(KeyboardAction.NoteUp { midi }))
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                    v.describe_label(white_key_hint(wi))
+                }
+            }
+
+            // Sculpted obsidian black keys layer aligned over white-key seams via Fr grid tracks.
+            v.grid("blacks", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, gap: 0.0 }, BLACK_TRACKS) { mut v =>
+                for bi in 0u64..21u64 {
+                    let semi = BLACK_SLOTS[bi]
+                    if semi == 255u8 {
+                        v.row_at("sp", bi, ui.Box.fill()) { mut _v => () }
+                    } else {
+                        let midi = keyboard_midi_for_offset(model.base_octave, semi)
+                        let is_user = keyboard_note_active(model.user_notes, semi)
+                        let is_agent = keyboard_note_active(model.agent_notes, semi)
+
+                        let b_from = if is_agent {
+                            ui.Color.from_rgb(0x9E72FFu32, 1.0)
+                        } else if is_user {
+                            ui.Color.from_rgb(0x3CC0ECu32, 1.0)
+                        } else {
+                            ui.Color.from_rgb(0x252D3Fu32, 1.0)
+                        }
+                        let b_to = if is_agent {
+                            ui.Color.from_rgb(0x6339CCu32, 1.0)
+                        } else if is_user {
+                            ui.Color.from_rgb(0x147BA3u32, 1.0)
+                        } else {
+                            ui.Color.from_rgb(0x0E121Bu32, 1.0)
+                        }
+                        let b_rim = if is_agent {
+                            pal.accent_violet
+                        } else if is_user {
+                            pal.accent_cyan
+                        } else {
+                            calibrated_rim(0x121620u32, 0xE6F0FFu32, 0.16)
+                        }
+                        let bk_st = v.style(ui.Style {
+                            gradient: .Some(ui.Gradient {
+                                from: b_from
+                                to: b_to
+                                vertical: true
+                                rim_alpha: 0.0
+                            })
+                            border: .Some(b_rim)
+                            border_w: if is_user || is_agent { 1.0 } else { 0.65 }
+                            corners: .Rounded
+                            radii: .Some(ui.CornerRadii.new(2.0, 2.0, 6.0, 6.0))
+                            glass: .Pill
+                            glass_rim: .Some(studio_pill_rim(theme))
+                            shadow_blur: 8.0
+                            shadow_dy: 4.0
+                            shadow_alpha: pal.shadow_alpha * 0.95
+                        })
+
+                        v.col_at("bk", bi, ui.Box { style: bk_st, w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut _v =>
+                            ()
+                        }
+                        v.on_input_masked(piano_key_mask()) { move e: ui.InputEvent =>
+                            match e.kind {
+                                .Down { button, .. } => {
+                                    if button is ui.Button.Left {
+                                        ui.Reply.Send(map(KeyboardAction.NoteDown { midi }))
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
+                                }
+                                .Up { button } => {
+                                    if button is ui.Button.Left {
+                                        ui.Reply.Send(map(KeyboardAction.NoteUp { midi }))
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
+                                }
+                                .Cancel => ui.Reply.Send(map(KeyboardAction.NoteUp { midi }))
+                                _ => ui.Reply.Pass
+                            }
+                        }
+                        v.describe_label("Sharp")
+                    }
+                }
+            }
+        }
+    }
+}

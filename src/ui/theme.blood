@@ -1,0 +1,255 @@
+/// Layered dark and light Apple Liquid Glass palettes and linear-light specular rim calibration.
+namespace pulse
+
+/// Complete studio color palette for dark obsidian glass and light frosted alabaster modes.
+pub struct StudioPalette {
+    pub dark: bool
+    pub canvas_top: ui.Color
+    pub canvas_bottom: ui.Color
+    pub card_bg: ui.Color
+    pub card_hover: ui.Color
+    pub well_bg: ui.Color
+    pub pill_bg: ui.Color
+    pub pill_hover: ui.Color
+    pub pill_pressed: ui.Color
+    pub frosted_bg: ui.Color
+    pub scrim_bg: ui.Color
+    pub border_subtle: ui.Color
+    pub border_strong: ui.Color
+    pub rim_card: ui.Color
+    pub rim_pill: ui.Color
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub accent_crimson: ui.Color
+    pub accent_cyan: ui.Color
+    pub accent_amber: ui.Color
+    pub accent_violet: ui.Color
+    pub accent_emerald: ui.Color
+    pub key_white: ui.Color
+    pub key_white_hover: ui.Color
+    pub key_black: ui.Color
+    pub key_black_hover: ui.Color
+    pub shadow_alpha: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn srgb_ch_to_linear(v: u8) -> f32 {
+    color.from_srgb_u8(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn linear_ch_to_srgb_f32(lin: f32) -> f32 {
+    ui.linear_to_srgb_u8(lin).to_f32() / 255.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn srgb_f32_to_linear(s: f32) -> f32 {
+    let clamped = ui.clamp01(s)
+    if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        std.f32.pow((clamped + 0.055) / 1.055, 2.4)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rgb_luminance(rgb: u32) -> f32 {
+    let r = srgb_ch_to_linear(((rgb >> 16) & 255u32).to_u8())
+    let g = srgb_ch_to_linear(((rgb >> 8) & 255u32).to_u8())
+    let b = srgb_ch_to_linear((rgb & 255u32).to_u8())
+    0.212639 * r + 0.715169 * g + 0.072192 * b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calibrate_rim_channel(fill_u8: u8, rim_u8: u8, alpha: f32, cov: f32) -> f32 {
+    let vf = fill_u8.to_f32() / 255.0
+    let vr = rim_u8.to_f32() / 255.0
+    let target = srgb_f32_to_linear(vf + alpha * (vr - vf))
+    let base = srgb_ch_to_linear(fill_u8) * (1.0 - cov)
+    let diff = target - base
+    if diff > 0.0 { diff / cov } else { 0.0 }
+}
+
+/// Converts a design-space sRGB rim strength (`0.0..1.0`) into linear-light `ui.Color` so Metal's
+/// linear premultiplied blending renders delicate, uniform hairlines on dark and light glass.
+pub fn calibrated_rim(fill_rgb: u32, rim_rgb: u32, target_srgb_alpha: f32) -> ui.Color {
+    let a = ui.clamp01(target_srgb_alpha)
+    if a <= 0.0005 {
+        return ui.Color.clear()
+    }
+    let y_fill = rgb_luminance(fill_rgb)
+    let y_rim = rgb_luminance(rim_rgb)
+    let cov = if (y_rim - y_fill).abs() < 0.002 {
+        a
+    } else {
+        let vf = linear_ch_to_srgb_f32(y_fill)
+        let vr = linear_ch_to_srgb_f32(y_rim)
+        let target_y = srgb_f32_to_linear(vf + a * (vr - vf))
+        ui.clamp01((target_y - y_fill) / (y_rim - y_fill))
+    }
+    if cov <= 0.0005 {
+        return ui.Color.clear()
+    }
+    let fr = ((fill_rgb >> 16) & 255u32).to_u8()
+    let fg = ((fill_rgb >> 8) & 255u32).to_u8()
+    let fb = (fill_rgb & 255u32).to_u8()
+    let rr = ((rim_rgb >> 16) & 255u32).to_u8()
+    let rg = ((rim_rgb >> 8) & 255u32).to_u8()
+    let rb = (rim_rgb & 255u32).to_u8()
+    ui.Color {
+        r: calibrate_rim_channel(fr, rr, a, cov)
+        g: calibrate_rim_channel(fg, rg, a, cov)
+        b: calibrate_rim_channel(fb, rb, a, cov)
+        a: cov
+    }
+}
+
+/// Returns the calibrated studio palette for `theme` (`.Dark` obsidian or `.Light` alabaster).
+pub fn studio_palette(theme: ui.tokens.Theme) -> StudioPalette {
+    match theme {
+        .Dark => StudioPalette {
+            dark: true
+            canvas_top: ui.Color.from_rgb(0x090C12u32, 0.94)
+            canvas_bottom: ui.Color.from_rgb(0x0F141Fu32, 0.96)
+            card_bg: ui.Color.from_rgb(0x161B26u32, 0.68)
+            card_hover: ui.Color.from_rgb(0x1D2433u32, 0.76)
+            well_bg: ui.Color.from_rgb(0x090C13u32, 0.88)
+            pill_bg: ui.Color.from_rgb(0x202737u32, 0.72)
+            pill_hover: ui.Color.from_rgb(0x2A3347u32, 0.84)
+            pill_pressed: ui.Color.from_rgb(0x1A202Eu32, 0.90)
+            frosted_bg: ui.Color.from_rgb(0x161C28u32, 0.56)
+            scrim_bg: ui.Color.from_rgb(0x04060Au32, 0.52)
+            border_subtle: calibrated_rim(0x161B26u32, 0xE6EEF8u32, 0.085)
+            border_strong: calibrated_rim(0x161B26u32, 0xF4F8FFu32, 0.16)
+            rim_card: calibrated_rim(0x161B26u32, 0xEAF2FFu32, 0.115)
+            rim_pill: calibrated_rim(0x202737u32, 0xF2F7FFu32, 0.145)
+            text_primary: ui.Color.from_rgb(0xF3F6FCu32, 1.0)
+            text_secondary: ui.Color.from_rgb(0xC2CCE0u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x9BA6BCu32, 1.0)
+            accent_crimson: ui.Color.from_rgb(0xFF4D62u32, 1.0)
+            accent_cyan: ui.Color.from_rgb(0x4CC9F0u32, 1.0)
+            accent_amber: ui.Color.from_rgb(0xF7B046u32, 1.0)
+            accent_violet: ui.Color.from_rgb(0xB088FFu32, 1.0)
+            accent_emerald: ui.Color.from_rgb(0x36D399u32, 1.0)
+            key_white: ui.Color.from_rgb(0xE6ECF5u32, 0.92)
+            key_white_hover: ui.Color.from_rgb(0xF5F8FDu32, 0.97)
+            key_black: ui.Color.from_rgb(0x121620u32, 0.96)
+            key_black_hover: ui.Color.from_rgb(0x1E2536u32, 0.98)
+            shadow_alpha: 0.42
+        }
+        .Light => StudioPalette {
+            dark: false
+            canvas_top: ui.Color.from_rgb(0xEEF2F8u32, 0.95)
+            canvas_bottom: ui.Color.from_rgb(0xE0E6F0u32, 0.97)
+            card_bg: ui.Color.from_rgb(0xFFFFFFu32, 0.78)
+            card_hover: ui.Color.from_rgb(0xFFFFFFu32, 0.88)
+            well_bg: ui.Color.from_rgb(0xE5EAF2u32, 0.92)
+            pill_bg: ui.Color.from_rgb(0xF7F9FCu32, 0.84)
+            pill_hover: ui.Color.from_rgb(0xFFFFFFu32, 0.95)
+            pill_pressed: ui.Color.from_rgb(0xDCE3EEu32, 0.95)
+            frosted_bg: ui.Color.from_rgb(0xF8FAFDu32, 0.68)
+            scrim_bg: ui.Color.from_rgb(0x0E131Du32, 0.32)
+            border_subtle: calibrated_rim(0xFFFFFFu32, 0x1A2233u32, 0.11)
+            border_strong: calibrated_rim(0xFFFFFFu32, 0x1A2233u32, 0.22)
+            rim_card: calibrated_rim(0xFFFFFFu32, 0x1B2434u32, 0.12)
+            rim_pill: calibrated_rim(0xF7F9FCu32, 0x1B2434u32, 0.15)
+            text_primary: ui.Color.from_rgb(0x141923u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x3B4559u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x5B667Cu32, 1.0)
+            accent_crimson: ui.Color.from_rgb(0xD42A42u32, 1.0)
+            accent_cyan: ui.Color.from_rgb(0x0277BDu32, 1.0)
+            accent_amber: ui.Color.from_rgb(0xB86200u32, 1.0)
+            accent_violet: ui.Color.from_rgb(0x6D3CD6u32, 1.0)
+            accent_emerald: ui.Color.from_rgb(0x0D7A52u32, 1.0)
+            key_white: ui.Color.from_rgb(0xFFFFFFu32, 0.96)
+            key_white_hover: ui.Color.from_rgb(0xF2F6FCu32, 1.0)
+            key_black: ui.Color.from_rgb(0x1E2532u32, 0.96)
+            key_black_hover: ui.Color.from_rgb(0x2E374Au32, 0.98)
+            shadow_alpha: 0.18
+        }
+    }
+}
+
+/// Maps a semantic `StudioAccent` role to its concrete color in `pal`.
+pub fn accent_color(pal: StudioPalette, accent: StudioAccent) -> ui.Color {
+    match accent {
+        .Crimson => pal.accent_crimson
+        .Cyan => pal.accent_cyan
+        .Amber => pal.accent_amber
+        .Violet => pal.accent_violet
+        .Emerald => pal.accent_emerald
+    }
+}
+
+/// Specular `GlassRim` optics for studio glass cards (non-frosted, preserves subtle prism dispersion).
+pub fn studio_card_rim(theme: ui.tokens.Theme, elevated: bool) -> ui.GlassRim {
+    match theme {
+        .Dark => ui.GlassRim {
+            width: 0.65
+            glow_spread: if elevated { 7.0 } else { 5.0 }
+            glow: if elevated { 0.028 } else { 0.016 }
+            prism: if elevated { 0.10 } else { 0.05 }
+            sheen: 0.68
+            corner: 0.55
+            wash: if elevated { 0.018 } else { 0.010 }
+        }
+        .Light => ui.GlassRim {
+            width: 0.65
+            glow_spread: 4.0
+            glow: 0.008
+            prism: 0.04
+            sheen: 0.45
+            corner: 0.35
+            wash: 0.008
+        }
+    }
+}
+
+/// Specular `GlassRim` optics for floating pills, chips, and tactile buttons.
+pub fn studio_pill_rim(theme: ui.tokens.Theme) -> ui.GlassRim {
+    match theme {
+        .Dark => ui.GlassRim {
+            width: 0.55
+            glow_spread: 4.0
+            glow: 0.018
+            prism: 0.04
+            sheen: 0.72
+            corner: 0.42
+            wash: 0.015
+        }
+        .Light => ui.GlassRim {
+            width: 0.55
+            glow_spread: 3.5
+            glow: 0.006
+            prism: 0.02
+            sheen: 0.40
+            corner: 0.25
+            wash: 0.006
+        }
+    }
+}
+
+/// Specular `GlassRim` optics for frosted overlay sheets (`prism: 0.0` because `QUAD_FROST` owns `border.w`).
+pub fn studio_frosted_rim(theme: ui.tokens.Theme) -> ui.GlassRim {
+    match theme {
+        .Dark => ui.GlassRim {
+            width: 0.75
+            glow_spread: 7.0
+            glow: 0.024
+            prism: 0.0
+            sheen: 0.75
+            corner: 0.60
+            wash: 0.014
+        }
+        .Light => ui.GlassRim {
+            width: 0.75
+            glow_spread: 5.0
+            glow: 0.008
+            prism: 0.0
+            sheen: 0.45
+            corner: 0.35
+            wash: 0.008
+        }
+    }
+}

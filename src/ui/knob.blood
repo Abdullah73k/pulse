@@ -1,0 +1,404 @@
+/// Interactive Apple Liquid Glass rotary studio knob with 270-degree arc gauge, specular glass cap,
+/// spring smoothing, vertical drag + Shift fine precision, double-click reset, and AI agent halo.
+namespace pulse
+
+priv const KNOB_ARC_START: f32 = 2.3561945
+priv const KNOB_ARC_SWEEP: f32 = 4.7123890
+priv const KNOB_ARC_END: f32 = 7.0685835
+priv const KNOB_ARC_MID: f32 = 4.7123890
+priv const KNOB_DRAG_RANGE_PT: f32 = 160.0
+priv const KNOB_DRAG_FINE_PT: f32 = 640.0
+
+/// Actions emitted by `draw_knob` on pointer drag, double-click reset, scroll wheel, or arrow keys.
+@derive(Copy, Eq, Show)
+pub enum KnobAction {
+    DragStart { id: u16, y: f32, start_value: f32 }
+    Set { id: u16, value: f32 }
+    DragEnd { id: u16 }
+    Reset { id: u16 }
+}
+
+/// Pure view model for one studio rotary knob (zero heap allocations per frame).
+pub struct KnobModel {
+    pub id: u16
+    pub label: str
+    pub value_text: str
+    pub value: f32
+    pub default_value: f32
+    pub bipolar: bool = false
+    pub accent: StudioAccent = StudioAccent.Cyan
+    pub agent_pulse: f32 = 0.0
+    pub size: f32 = KNOB_SIZE_MD
+    pub step: f32 = 0.04
+}
+
+/// Lightweight pointer-drag anchor owned by the caller to turn raw vertical pointer motion into
+/// smooth normal or Shift-fine rotary knob values.
+@derive(Copy, Eq, Show)
+pub struct KnobDrag {
+    pub active_id: u16 = 0u16
+    pub active: bool = false
+    pub start_y: f32 = 0.0
+    pub start_value: f32 = 0.0
+}
+
+/// Returns an idle `KnobDrag` with no active capture.
+pub fn KnobDrag.idle() -> KnobDrag {
+    KnobDrag {}
+}
+
+/// Returns true while `id` is the actively dragged knob.
+pub fn KnobDrag.is_dragging(d: KnobDrag, id: u16) -> bool {
+    d.active && d.active_id == id
+}
+
+/// Updates drag state in response to `action`.
+pub fn KnobDrag.update(mut d: KnobDrag, action: KnobAction) {
+    match action {
+        .DragStart { id, y, start_value } => {
+            d.active_id = id
+            d.active = true
+            d.start_y = y
+            d.start_value = ui.clamp01(start_value)
+        }
+        .DragEnd { .. } => {
+            d.active = false
+        }
+        .Reset { .. } => {
+            d.active = false
+        }
+        .Set { .. } => ()
+    }
+}
+
+/// Maps vertical drag delta (`dy_pt < 0` dragging upward increases value) to a clamped `0.0..1.0`
+/// knob value. Holding `fine` (Shift) slows travel by 4x for surgical studio parameter tuning.
+pub fn knob_drag_value(start_value: f32, dy_pt: f32, fine: bool) -> f32 {
+    let span = if fine { KNOB_DRAG_FINE_PT } else { KNOB_DRAG_RANGE_PT }
+    ui.clamp01(start_value - dy_pt / span)
+}
+
+/// Steps a knob value by `delta_steps` (positive increases), applying 5x finer resolution when
+/// `fine` (Shift) is held, and clamping to `0.0..1.0`.
+pub fn knob_step_value(value: f32, delta_steps: f32, step_size: f32, fine: bool) -> f32 {
+    let eff = if fine { step_size * 0.2 } else { step_size }
+    ui.clamp01(value + delta_steps * eff)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn knob_input_mask() -> ui.InputMask {
+    ui.InputMask.of(.Down)
+        .with(.Move)
+        .with(.Up)
+        .with(.Cancel)
+        .with(.Wheel)
+        .with(.Key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_knob_dial(
+    mut c: ui.canvas.Ctx,
+    size: f32,
+    val: f32,
+    bipolar: bool,
+    pal: StudioPalette,
+    acc: ui.Color,
+    agent_pulse: f32,
+    dragging: bool,
+) {
+    let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    let tick_r0 = size * 0.435
+    let tick_r1 = size * 0.485
+    let track_r = size * 0.375
+    let clamped = ui.clamp01(val)
+
+    // 11 radial dial ticks across the 270-degree sweep.
+    for ti in 0u64..11u64 {
+        let frac = ti.to_f32() / 10.0
+        let ang = KNOB_ARC_START + frac * KNOB_ARC_SWEEP
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let major = ti == 0u64 || ti == 5u64 || ti == 10u64
+        let r0 = if major { tick_r0 - 1.0 } else { tick_r0 }
+        let tick_col = if major {
+            pal.text_muted.with_alpha(if pal.dark { 0.65 } else { 0.55 })
+        } else {
+            pal.text_muted.with_alpha(if pal.dark { 0.32 } else { 0.30 })
+        }
+        c.line(
+            ui.canvas.Pt.new(center.x + ca * r0, center.y + sa * r0),
+            ui.canvas.Pt.new(center.x + ca * tick_r1, center.y + sa * tick_r1),
+            ui.canvas.StrokeStyle { width: if major { 1.35 } else { 1.0 }, ink: tick_col },
+        )
+    }
+
+    // Live AI agent violet halo when MCP or CLI is actively modulating this parameter.
+    let pulse = ui.clamp01(agent_pulse)
+    if pulse > 0.01 {
+        let halo_r = size * 0.455
+        c.arc(
+            center,
+            halo_r,
+            0.0,
+            motion.TAU,
+            ui.canvas.StrokeStyle {
+                width: 5.5
+                ink: pal.accent_violet.with_alpha(0.26 * pulse)
+            },
+        )
+        c.arc(
+            center,
+            halo_r,
+            0.0,
+            motion.TAU,
+            ui.canvas.StrokeStyle {
+                width: 1.5
+                ink: pal.accent_violet.with_alpha(0.82 * pulse)
+            },
+        )
+    }
+
+    // Recessed 270-degree arc track.
+    let track_ink = if pal.dark {
+        ui.Color.from_rgb(0x283246u32, 0.78)
+    } else {
+        ui.Color.from_rgb(0xC2CCDCu32, 0.90)
+    }
+    c.arc(
+        center,
+        track_r,
+        KNOB_ARC_START,
+        KNOB_ARC_END,
+        ui.canvas.StrokeStyle { width: 3.4, ink: track_ink },
+    )
+
+    // Glowing value arc (unipolar from 7:30 or bipolar from 12:00).
+    let val_ang = KNOB_ARC_START + clamped * KNOB_ARC_SWEEP
+    let arc_a0 = if bipolar {
+        if val_ang < KNOB_ARC_MID { val_ang } else { KNOB_ARC_MID }
+    } else {
+        KNOB_ARC_START
+    }
+    let arc_a1 = if bipolar {
+        if val_ang < KNOB_ARC_MID { KNOB_ARC_MID } else { val_ang }
+    } else {
+        val_ang
+    }
+    if arc_a1 - arc_a0 > 0.02 {
+        let glow_alpha = if dragging { 0.34 } else { 0.22 }
+        c.arc(
+            center,
+            track_r,
+            arc_a0,
+            arc_a1,
+            ui.canvas.StrokeStyle { width: 7.4, ink: acc.with_alpha(glow_alpha) },
+        )
+        c.arc(
+            center,
+            track_r,
+            arc_a0,
+            arc_a1,
+            ui.canvas.StrokeStyle { width: 3.1, ink: acc },
+        )
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_knob_pointer(
+    mut c: ui.canvas.Ctx,
+    size: f32,
+    val: f32,
+    pal: StudioPalette,
+    acc: ui.Color,
+    dragging: bool,
+) {
+    let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    let ang = KNOB_ARC_START + ui.clamp01(val) * KNOB_ARC_SWEEP
+    let ca = std.f32.cos(ang)
+    let sa = std.f32.sin(ang)
+    let r0 = size * 0.075
+    let r1 = size * 0.235
+    let needle = if dragging {
+        acc
+    } else if pal.dark {
+        ui.Color.from_rgb(0xF6F9FFu32, 0.96)
+    } else {
+        ui.Color.from_rgb(0x141A26u32, 0.92)
+    }
+    c.line(
+        ui.canvas.Pt.new(center.x + ca * r0, center.y + sa * r0),
+        ui.canvas.Pt.new(center.x + ca * r1, center.y + sa * r1),
+        ui.canvas.StrokeStyle { width: 2.2, ink: needle },
+    )
+}
+
+/// Renders an interactive Apple Liquid Glass rotary knob with spring smoothing, specular circular
+/// glass cap, vertical drag + Shift fine precision, double-click reset, wheel/keyboard support,
+/// and live violet AI agent modulation halo.
+pub fn draw_knob<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: KnobModel,
+    drag: KnobDrag,
+    theme: ui.tokens.Theme,
+    map: fn(KnobAction) -> Msg,
+) {
+    let pal = studio_palette(theme)
+    let acc = accent_color(pal, model.accent)
+    let size = if model.size < KNOB_SIZE_SM { KNOB_SIZE_SM } else { model.size }
+    let outer_w = if size + 30.0 > 88.0 { size + 30.0 } else { 88.0 }
+    let dragging = drag.is_dragging(model.id)
+    let cap_d = size * 0.55
+
+    let lbl_col = if model.agent_pulse > 0.05 {
+        ui.Color.over_srgb(pal.accent_violet, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.35)
+    } else if dragging {
+        acc
+    } else {
+        pal.text_secondary
+    }
+    let val_col = if dragging || model.agent_pulse > 0.05 {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    }
+    let lbl_st = v.style(ui.Style {
+        color: .Some(lbl_col)
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center)
+        text_trim: .Cap
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(val_col)
+        font: font_readout(10.5, .Center)
+        text_trim: .Cap
+    })
+    let cap_from = if pal.dark {
+        if dragging { ui.Color.from_rgb(0x303B52u32, 0.96) } else { ui.Color.from_rgb(0x283144u32, 0.94) }
+    } else {
+        ui.Color.from_rgb(0xFFFFFFu32, 0.98)
+    }
+    let cap_to = if pal.dark {
+        ui.Color.from_rgb(0x131823u32, 0.98)
+    } else {
+        ui.Color.from_rgb(0xDDE4F0u32, 0.98)
+    }
+    let cap_rim = if model.agent_pulse > 0.05 {
+        pal.accent_violet.with_alpha(0.75)
+    } else if dragging {
+        acc.with_alpha(0.72)
+    } else {
+        pal.rim_pill
+    }
+    let cap_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: cap_from
+            to: cap_to
+            vertical: true
+            rim_alpha: 0.0
+        })
+        border: .Some(cap_rim)
+        border_w: 0.75
+        corners: .Circle
+        glass: .Pill
+        glass_rim: .Some(studio_pill_rim(theme))
+        shadow_blur: 9.0
+        shadow_dy: 3.0
+        shadow_alpha: pal.shadow_alpha * 0.85
+    })
+    let cap_wrap_st = v.style(ui.Style {
+        pad: ui.Insets.all((size - cap_d) * 0.5)
+    })
+
+    v.col(key, ui.Box { w: .Fixed { pt: outer_w }, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        let token = if model.agent_pulse > 0.05 { motion_knob_agent() } else { motion_knob_drag() }
+        let shown_val = if dragging {
+            ui.clamp01(model.value)
+        } else {
+            ui.clamp01(v.spring("pos", ui.clamp01(model.value), token))
+        }
+
+        v.text("label", model.label, lbl_st)
+
+        v.stack("dial", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+            v.canvas_static("ring", ui.Size.new(size, size)) { mut c =>
+                paint_knob_dial(mut c, size, shown_val, model.bipolar, pal, acc, model.agent_pulse, dragging)
+            }
+            v.col("cap_wrap", ui.Box { style: cap_wrap_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.rect("cap", ui.Box { style: cap_st, w: .Fixed { pt: cap_d }, h: .Fixed { pt: cap_d } })
+            }
+            v.canvas_static("needle", ui.Size.new(size, size)) { mut c =>
+                paint_knob_pointer(mut c, size, shown_val, pal, acc, dragging)
+            }
+        }
+        v.on_input_masked(knob_input_mask()) { move e: ui.InputEvent =>
+            match e.kind {
+                .Down { button, clicks } => {
+                    if !(button is ui.Button.Left) {
+                        ui.Reply.Pass
+                    } else if clicks >= 2u32 {
+                        ui.Reply.Send(map(KnobAction.Reset { id: model.id }))
+                    } else {
+                        ui.Reply.Send(map(KnobAction.DragStart {
+                            id: model.id
+                            y: e.y
+                            start_value: model.value
+                        }))
+                    }
+                }
+                .Move => {
+                    if drag.is_dragging(model.id) {
+                        let next = knob_drag_value(drag.start_value, e.y - drag.start_y, e.mods.shift)
+                        ui.Reply.Send(map(KnobAction.Set { id: model.id, value: next }))
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Up { button } => {
+                    if (button is ui.Button.Left) && drag.is_dragging(model.id) {
+                        ui.Reply.Send(map(KnobAction.DragEnd { id: model.id }))
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Cancel => {
+                    if drag.is_dragging(model.id) {
+                        ui.Reply.Send(map(KnobAction.DragEnd { id: model.id }))
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                .Wheel { dy, .. } => {
+                    let dir: f32 = if dy < 0.0 { 1.0 } else if dy > 0.0 { -1.0 } else { 0.0 }
+                    if dir == 0.0 {
+                        ui.Reply.Pass
+                    } else {
+                        let next = knob_step_value(model.value, dir, model.step, e.mods.shift)
+                        ui.Reply.Send(map(KnobAction.Set { id: model.id, value: next }))
+                    }
+                }
+                .Key { key: key_in, .. } => {
+                    match key_in {
+                        ui.KeyIn.Up | ui.KeyIn.Right => {
+                            let next = knob_step_value(model.value, 1.0, model.step, e.mods.shift)
+                            ui.Reply.Send(map(KnobAction.Set { id: model.id, value: next }))
+                        }
+                        ui.KeyIn.Down | ui.KeyIn.Left => {
+                            let next = knob_step_value(model.value, -1.0, model.step, e.mods.shift)
+                            ui.Reply.Send(map(KnobAction.Set { id: model.id, value: next }))
+                        }
+                        ui.KeyIn.Backspace | ui.KeyIn.Delete => {
+                            ui.Reply.Send(map(KnobAction.Reset { id: model.id }))
+                        }
+                        _ => ui.Reply.Pass
+                    }
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+        v.describe_label(model.label)
+        v.describe_range(model.value, 0.0, 1.0, true, false)
+
+        v.text("val", model.value_text, val_st)
+    }
+}

@@ -1,0 +1,734 @@
+/// Pure-Blood headless interaction, strict layout-lint, warm-frame zero-alloc Tape, and
+/// Retina Metal offscreen visual showcase tests for the Pulse Liquid Glass UI design system.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+priv enum StudioMsg {
+    Knob(KnobAction)
+    Seq(SequencerAction)
+    Key(KeyboardAction)
+    Code(CodeDrawerAction)
+    Onboard(OnboardingAction)
+    Noop
+}
+
+priv struct StudioFixture {
+    theme: ui.tokens.Theme
+    knobs: [KnobModel; 8]
+    knob_drag: KnobDrag
+    seq: SequencerModel
+    keys: KeyboardModel
+    scope: ScopeModel
+    code: CodeDrawerModel
+    lines: [CodeLine; 7]
+    onboarding: OnboardingModel
+    copy_count: u32 = 0u32
+    export_count: u32 = 0u32
+    clear_count: u32 = 0u32
+    last_note_down: u8 = 255u8
+    last_note_up: u8 = 255u8
+    last_reset_knob: u16 = 65535u16
+}
+
+priv fn default_fixture() -> StudioFixture {
+    let lanes: [SequencerLane; 5] = [
+        SequencerLane {
+            name: "KICK"
+            accent: .Crimson
+            steps: [2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8]
+        },
+        SequencerLane {
+            name: "SNARE"
+            accent: .Amber
+            steps: [0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 1u8]
+        },
+        SequencerLane {
+            name: "CLAP"
+            accent: .Violet
+            steps: [0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        },
+        SequencerLane {
+            name: "HAT"
+            accent: .Cyan
+            steps: [1u8, 0u8, 2u8, 0u8, 1u8, 0u8, 1u8, 1u8, 1u8, 0u8, 2u8, 0u8, 1u8, 0u8, 1u8, 2u8]
+        },
+        SequencerLane {
+            name: "SYNTH"
+            accent: .Emerald
+            steps: [2u8, 0u8, 0u8, 1u8, 0u8, 0u8, 2u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8]
+        },
+    ]
+    let knobs: [KnobModel; 8] = [
+        KnobModel {
+            id: 0u16, label: "CUTOFF", value_text: "2.42kHz", value: 0.68, default_value: 0.50,
+            accent: .Cyan, agent_pulse: 0.92,
+        },
+        KnobModel {
+            id: 1u16, label: "RESO", value_text: "38%", value: 0.38, default_value: 0.25,
+            accent: .Cyan,
+        },
+        KnobModel {
+            id: 2u16, label: "DETUNE", value_text: "+9.5ct", value: 0.64, default_value: 0.50,
+            bipolar: true, accent: .Amber,
+        },
+        KnobModel {
+            id: 3u16, label: "DRIVE", value_text: "24%", value: 0.24, default_value: 0.15,
+            accent: .Crimson,
+        },
+        KnobModel {
+            id: 4u16, label: "ATTACK", value_text: "18 ms", value: 0.18, default_value: 0.10,
+            accent: .Emerald,
+        },
+        KnobModel {
+            id: 5u16, label: "RELEASE", value_text: "420 ms", value: 0.56, default_value: 0.45,
+            accent: .Emerald,
+        },
+        KnobModel {
+            id: 6u16, label: "REVERB", value_text: "46%", value: 0.46, default_value: 0.30,
+            accent: .Violet,
+        },
+        KnobModel {
+            id: 7u16, label: "MASTER", value_text: "-3.2dB", value: 0.78, default_value: 0.75,
+            accent: .Amber,
+        },
+    ]
+    let user_mask = keyboard_set_note(
+        keyboard_set_note(
+            keyboard_set_note(keyboard_set_note(0u32, 0u8, true), 4u8, true),
+            7u8,
+            true,
+        ),
+        11u8,
+        true,
+    )
+    let agent_mask = keyboard_set_note(keyboard_set_note(0u32, 14u8, true), 18u8, true)
+
+    StudioFixture {
+        theme: ui.tokens.Theme.Dark
+        knobs
+        knob_drag: KnobDrag.idle()
+        seq: SequencerModel {
+            lanes
+            lane_count: 5u8
+            playing: true
+            current_step: 4u8
+        }
+        keys: KeyboardModel {
+            base_octave: 3i8
+            user_notes: user_mask
+            agent_notes: agent_mask
+            chord_text: "Cmaj9"
+            range_text: "C3 - B4"
+            show_hints: true
+        }
+        scope: ScopeModel {
+            samples: scope_demo_wave(0.45)
+            stems: [0.76, 0.54, 0.88, 0.66, 0.42, 0.81]
+            peak_l: 0.82
+            peak_r: 0.77
+            rms_l: 0.70
+            rms_r: 0.66
+            lufs_text: "-11.4 LUFS"
+            voices_text: "6 VOICES"
+            accent: .Cyan
+            agent_active: true
+        }
+        code: CodeDrawerModel {
+            open: true
+            title: "LIVE BLOOD SCORE"
+            file_hint: "aurora_pad.blood · 7 lines"
+            copied: false
+            open_height: 136.0
+        }
+        lines: sample_blood_score()
+        onboarding: OnboardingModel { visible: false }
+    }
+}
+
+priv fn map_knob(a: KnobAction) -> StudioMsg { StudioMsg.Knob(a) }
+priv fn map_seq(a: SequencerAction) -> StudioMsg { StudioMsg.Seq(a) }
+priv fn map_key(a: KeyboardAction) -> StudioMsg { StudioMsg.Key(a) }
+priv fn map_code(a: CodeDrawerAction) -> StudioMsg { StudioMsg.Code(a) }
+priv fn map_onboard(a: OnboardingAction) -> StudioMsg { StudioMsg.Onboard(a) }
+
+priv fn draw_studio_header(mut v: ui.View<StudioMsg>, app: StudioFixture) {
+    let pal = studio_palette(app.theme)
+    let word_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: font_display(20.0)
+        text_trim: .Cap
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: font_caption()
+        text_trim: .Cap
+    })
+    let logo_st = v.style(ui.Style {
+        bg: .Some(pal.accent_crimson.with_alpha(if pal.dark { 0.24 } else { 0.16 }))
+        border: .Some(pal.accent_crimson.with_alpha(0.55))
+        border_w: 0.65
+        corners: .Squircle
+        radius: 9.0
+    })
+
+    glass_card(mut v, "topbar", app.theme, .Fill, .Fixed { pt: 48.0 }, 8.0, 0.0) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                let logo_ink = ui.Color.over_srgb(pal.accent_crimson, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.78)
+                v.row("logo", ui.Box { style: logo_st, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.system_symbol("sym", "waveform", 16.0, 14.0, 2u8, ui.IconTint.Color { color: logo_ink })
+                }
+                v.text("name", "Pulse", word_st)
+                v.text("sub", "Liquid Glass Synth", sub_st)
+            }
+
+            v.row("preset", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                glass_pill(mut v, "patch", app.theme, false, .Cyan) { mut v =>
+                    v.system_symbol("psym", "sparkles", 13.0, 11.0, 2u8, ui.IconTint.Color { color: pal.accent_cyan })
+                    let p_st = v.style(ui.Style {
+                        color: .Some(pal.text_primary)
+                        font: font_title(12.0)
+                        text_trim: .Cap
+                    })
+                    v.text("pname", "Aurora Glass · Poly 6", p_st)
+                }
+                glass_badge(mut v, "mcp", "LIVE MCP", app.theme, .Violet, true)
+            }
+
+            v.row("sys", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                glass_badge(mut v, "sr", "48 kHz · 64 smp", app.theme, .Emerald, false)
+                glass_badge(mut v, "mode", if pal.dark { "DARK GLASS" } else { "LIGHT GLASS" }, app.theme, .Cyan, false)
+            }
+        }
+    }
+}
+
+priv fn draw_studio(app: StudioFixture, mut v: ui.View<StudioMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        glass_backdrop(mut v, "backdrop", app.theme, 14.0, 10.0) { mut v =>
+            draw_studio_header(mut v, app)
+
+            // Upper deck: 8-knob synth matrix + live oscilloscope & stem meters (flush bottom edge).
+            v.row("upper", ui.Box { w: .Fill, h: .Fixed { pt: 244.0 }, align: .Start, gap: 10.0 }) { mut v =>
+                glass_card(mut v, "synth_deck", app.theme, .Fill, .Fill, 12.0, 10.0) { mut v =>
+                    glass_section_header(
+                        mut v,
+                        "hdr",
+                        GlassHeader {
+                            title: "SYNTH ENGINE"
+                            symbol: "slider.horizontal.3"
+                            detail: "2×4 MACRO MATRIX · MCP ACTIVE"
+                            accent: .Cyan
+                        },
+                        app.theme,
+                    )
+                    v.col("rows", ui.Box { w: .Fill, h: .Fill, justify: .SpaceEvenly, gap: 8.0 }) { mut v =>
+                        v.row("row_a", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceEvenly, gap: 8.0 }) { mut v =>
+                            draw_knob(mut v, "k0", app.knobs[0u64], app.knob_drag, app.theme, map_knob)
+                            draw_knob(mut v, "k1", app.knobs[1u64], app.knob_drag, app.theme, map_knob)
+                            draw_knob(mut v, "k2", app.knobs[2u64], app.knob_drag, app.theme, map_knob)
+                            draw_knob(mut v, "k3", app.knobs[3u64], app.knob_drag, app.theme, map_knob)
+                        }
+                        v.row("row_b", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceEvenly, gap: 8.0 }) { mut v =>
+                            draw_knob(mut v, "k4", app.knobs[4u64], app.knob_drag, app.theme, map_knob)
+                            draw_knob(mut v, "k5", app.knobs[5u64], app.knob_drag, app.theme, map_knob)
+                            draw_knob(mut v, "k6", app.knobs[6u64], app.knob_drag, app.theme, map_knob)
+                            draw_knob(mut v, "k7", app.knobs[7u64], app.knob_drag, app.theme, map_knob)
+                        }
+                    }
+                }
+
+                draw_scope_panel(mut v, "scope", app.scope, app.theme, 376.0, 110.0)
+            }
+
+            draw_sequencer_matrix(mut v, "seq", app.seq, app.theme, map_seq)
+            draw_keyboard(mut v, "kbd", app.keys, app.theme, map_key)
+            draw_code_drawer(mut v, "code", app.code, app.lines, app.theme, map_code)
+        }
+
+        draw_onboarding(mut v, "onboarding", app.onboarding, app.theme, map_onboard)
+    }
+}
+
+priv fn on_studio(mut app: StudioFixture, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>) -> ui.Cmds<StudioMsg> {
+    match msg {
+        .Knob(a) => {
+            app.knob_drag.update(a)
+            match a {
+                .Set { id, value } => {
+                    let ix = id.to_u64()
+                    if ix < 8u64 { app.knobs[ix].value = ui.clamp01(value) }
+                }
+                .Reset { id } => {
+                    let ix = id.to_u64()
+                    if ix < 8u64 {
+                        app.knobs[ix].value = app.knobs[ix].default_value
+                        app.last_reset_knob = id
+                    }
+                }
+                _ => ()
+            }
+        }
+        .Seq(a) => {
+            match a {
+                .ToggleStep { lane, step } => {
+                    let l = lane.to_u64()
+                    let s = step.to_u64()
+                    if l < 5u64 && s < 16u64 {
+                        app.seq.lanes[l].steps[s] = sequencer_toggle_step(app.seq.lanes[l].steps[s])
+                    }
+                }
+                .ToggleAccent { lane, step } => {
+                    let l = lane.to_u64()
+                    let s = step.to_u64()
+                    if l < 5u64 && s < 16u64 {
+                        app.seq.lanes[l].steps[s] = sequencer_toggle_accent(app.seq.lanes[l].steps[s])
+                    }
+                }
+                .ToggleMute { lane } => {
+                    let l = lane.to_u64()
+                    if l < 5u64 { app.seq.lanes[l].muted = !app.seq.lanes[l].muted }
+                }
+                .TogglePlay => { app.seq.playing = !app.seq.playing }
+                .ClearPattern => {
+                    app.clear_count = app.clear_count + 1u32
+                    for l in 0u64..5u64 {
+                        for s in 0u64..16u64 { app.seq.lanes[l].steps[s] = 0u8 }
+                    }
+                }
+            }
+        }
+        .Key(a) => {
+            match a {
+                .NoteDown { midi } => {
+                    app.last_note_down = midi
+                    let base = keyboard_midi_for_offset(app.keys.base_octave, 0u8)
+                    if midi >= base && midi - base < 24u8 {
+                        app.keys.user_notes = keyboard_set_note(app.keys.user_notes, midi - base, true)
+                    }
+                }
+                .NoteUp { midi } => {
+                    app.last_note_up = midi
+                    let base = keyboard_midi_for_offset(app.keys.base_octave, 0u8)
+                    if midi >= base && midi - base < 24u8 {
+                        app.keys.user_notes = keyboard_set_note(app.keys.user_notes, midi - base, false)
+                    }
+                }
+                .OctaveDown => {
+                    if app.keys.base_octave > 1i8 { app.keys.base_octave = app.keys.base_octave - 1i8 }
+                }
+                .OctaveUp => {
+                    if app.keys.base_octave < 6i8 { app.keys.base_octave = app.keys.base_octave + 1i8 }
+                }
+            }
+        }
+        .Code(a) => {
+            match a {
+                .Toggle => { app.code.open = !app.code.open }
+                .Copy => {
+                    app.code.copied = true
+                    app.copy_count = app.copy_count + 1u32
+                }
+                .Export => { app.export_count = app.export_count + 1u32 }
+            }
+        }
+        .Onboard(a) => {
+            match a {
+                .Dismiss => { app.onboarding.visible = false }
+            }
+        }
+        .Noop => ()
+    }
+    move cmds
+}
+
+priv fn step_headless(mut w: ui.Scene<StudioMsg>, app: StudioFixture, mut sh: ui.FakeShell) -> ui.engine.FrameKind {
+    w.step_with(app, mut sh, ui.OutlineText { advance: 7.0 }, draw_studio)
+}
+
+priv fn send_input(mut w: ui.Scene<StudioMsg>, mut app: StudioFixture, ev: ui.Input) {
+    w.input_with(mut app, ev, draw_studio, on_studio)
+}
+
+priv fn rect_center(r: ui.Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+test "studio palette, accents, and linear-light rim calibration" {
+    let dark = studio_palette(.Dark)
+    let light = studio_palette(.Light)
+    assert dark.dark && !light.dark
+    assert dark.shadow_alpha > light.shadow_alpha
+
+    let zero_rim = calibrated_rim(0x161B26u32, 0xFFFFFFu32, 0.0)
+    let soft_rim = calibrated_rim(0x161B26u32, 0xFFFFFFu32, 0.10)
+    let bold_rim = calibrated_rim(0x161B26u32, 0xFFFFFFu32, 0.24)
+    assert zero_rim.a == 0.0
+    assert soft_rim.a > 0.0 && soft_rim.a < bold_rim.a
+    assert soft_rim.a < 0.08 // Linear-light alpha stays much lower than raw 0.10 sRGB
+
+    assert accent_color(dark, .Crimson) == dark.accent_crimson
+    assert accent_color(dark, .Cyan) == dark.accent_cyan
+    assert accent_color(dark, .Amber) == dark.accent_amber
+    assert accent_color(dark, .Violet) == dark.accent_violet
+    assert accent_color(dark, .Emerald) == dark.accent_emerald
+
+    let fro_dark = studio_frosted_rim(.Dark)
+    let fro_light = studio_frosted_rim(.Light)
+    assert fro_dark.prism == 0.0 && fro_light.prism == 0.0
+    let knobs_dark = studio_glass_knobs(.Dark, 16.0)
+    let knobs_light = studio_glass_knobs(.Light, 16.0)
+    assert knobs_dark.corner_radius == 16.0 && knobs_light.corner_radius == 16.0
+    assert studio_card_rim(.Dark, true).glow > studio_card_rim(.Dark, false).glow
+    assert studio_pill_rim(.Dark).sheen > 0.5
+    assert SPACE_XS < SPACE_SM && SPACE_SM < SPACE_MD && SPACE_MD < SPACE_LG && SPACE_LG < SPACE_XL
+    assert RADIUS_PAD < RADIUS_CONTROL && RADIUS_CONTROL < RADIUS_WELL && RADIUS_WELL < RADIUS_CARD
+    assert KNOB_SIZE_SM < KNOB_SIZE_MD && KNOB_SIZE_MD < KNOB_SIZE_LG
+    assert SEQUENCER_STEPS == 16u64
+    let _ = motion_pad()
+    let _ = motion_sheet()
+}
+
+test "rotary knob vertical drag, shift fine precision, double-click reset, and wheel" {
+    // Pure math checks: upward drag increases value; fine mode is 4x slower.
+    let v_up = knob_drag_value(0.50, -40.0, false)
+    let v_fine = knob_drag_value(0.50, -40.0, true)
+    assert (v_up - 0.75).abs() < 0.001
+    assert (v_fine - 0.5625).abs() < 0.001
+    assert knob_drag_value(0.95, -80.0, false) == 1.0
+    assert knob_drag_value(0.05, 80.0, false) == 0.0
+    assert (knob_step_value(0.50, 1.0, 0.05, false) - 0.55).abs() < 0.001
+    assert (knob_step_value(0.50, 1.0, 0.05, true) - 0.51).abs() < 0.001
+
+    // Headless Scene interaction on knob k0 ("CUTOFF").
+    let app = default_fixture()
+    let w = ui.Scene.open<StudioMsg>(256u64, 1240.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = step_headless(mut w, app, mut sh)
+
+    let dial_id = ui.Id.root()
+        .child("root")
+        .child("backdrop")
+        .child("body")
+        .child("upper")
+        .child("synth_deck")
+        .child("rows")
+        .child("row_a")
+        .child("k0")
+        .child("dial")
+    let .Some(r) = w.rect_of(dial_id) else {
+        assert false
+        return
+    }
+    assert r.w >= KNOB_SIZE_MD - 0.5 && r.h >= KNOB_SIZE_MD - 0.5
+    let (cx, cy) = rect_center(r)
+
+    // Vertical drag upward 32 pt (+0.20 from 0.68 -> 0.88).
+    send_input(mut w, mut app, .Down { x: cx, y: cy })
+    assert app.knob_drag.is_dragging(0u16)
+    send_input(mut w, mut app, .Move { x: cx, y: cy - 32.0 })
+    assert (app.knobs[0u64].value - 0.88).abs() < 0.01
+    send_input(mut w, mut app, .Up { x: cx, y: cy - 32.0 })
+    assert !app.knob_drag.active
+
+    // Wheel up steps value higher.
+    let before_wheel = app.knobs[0u64].value
+    send_input(mut w, mut app, .Wheel { x: cx, y: cy, dy: -12.0 })
+    assert app.knobs[0u64].value > before_wheel
+
+    // Double-click within 400 ms resets knob to default_value (0.50).
+    let _ = step_headless(mut w, app, mut sh)
+    send_input(mut w, mut app, .Tick { now_ns: 100_000_000u64 })
+    send_input(mut w, mut app, .Down { x: cx, y: cy })
+    send_input(mut w, mut app, .Up { x: cx, y: cy })
+    send_input(mut w, mut app, .Tick { now_ns: 220_000_000u64 })
+    send_input(mut w, mut app, .Down { x: cx, y: cy })
+    send_input(mut w, mut app, .Up { x: cx, y: cy })
+    assert app.last_reset_knob == 0u16
+    assert (app.knobs[0u64].value - 0.50).abs() < 0.001
+}
+
+test "sequencer pads toggle steps, mute lanes, and control play and clear" {
+    assert sequencer_toggle_step(0u8) == 1u8
+    assert sequencer_toggle_step(1u8) == 0u8
+    assert sequencer_toggle_step(2u8) == 0u8
+    assert sequencer_toggle_accent(0u8) == 2u8
+    assert sequencer_toggle_accent(1u8) == 2u8
+    assert sequencer_toggle_accent(2u8) == 1u8
+
+    let app = default_fixture()
+    let w = ui.Scene.open<StudioMsg>(256u64, 1240.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = step_headless(mut w, app, mut sh)
+
+    let seq_root = ui.Id.root().child("root").child("backdrop").child("body").child("seq")
+    // Click lane 0 step 1 (initially 0 -> becomes 1).
+    let pad_id = seq_root.child("lane").index(0u64).child("beats").child("b").index(0u64).child("p").index(1u64)
+    let .Some(pr) = w.rect_of(pad_id) else {
+        assert false
+        return
+    }
+    assert pr.w >= MIN_TOUCH_TARGET && pr.h >= MIN_TOUCH_TARGET
+    let (px, py) = rect_center(pr)
+    send_input(mut w, mut app, .Down { x: px, y: py })
+    send_input(mut w, mut app, .Up { x: px, y: py })
+    assert app.seq.lanes[0u64].steps[1u64] == 1u8
+
+    // Click lane 0 mute button.
+    let mute_id = seq_root.child("lane").index(0u64).child("mute")
+    let .Some(mr) = w.rect_of(mute_id) else {
+        assert false
+        return
+    }
+    let (mx, my) = rect_center(mr)
+    send_input(mut w, mut app, .Down { x: mx, y: my })
+    send_input(mut w, mut app, .Up { x: mx, y: my })
+    assert app.seq.lanes[0u64].muted
+
+    // Click Play/Stop button and Clear button.
+    let play_id = seq_root.child("hdr").child("controls").child("play")
+    let .Some(plr) = w.rect_of(play_id) else {
+        assert false
+        return
+    }
+    let (plx, ply) = rect_center(plr)
+    send_input(mut w, mut app, .Down { x: plx, y: ply })
+    send_input(mut w, mut app, .Up { x: plx, y: ply })
+    assert !app.seq.playing
+
+    let clear_id = seq_root.child("hdr").child("controls").child("clear")
+    let .Some(cr) = w.rect_of(clear_id) else {
+        assert false
+        return
+    }
+    let (clx, cly) = rect_center(cr)
+    send_input(mut w, mut app, .Down { x: clx, y: cly })
+    send_input(mut w, mut app, .Up { x: clx, y: cly })
+    assert app.clear_count == 1u32 && app.seq.lanes[0u64].steps[0u64] == 0u8
+}
+
+test "keyboard triggers note down on press, note up on release, and shifts octaves" {
+    assert keyboard_midi_for_offset(3i8, 0u8) == 48u8
+    assert keyboard_midi_for_offset(3i8, 1u8) == 49u8
+    assert keyboard_midi_for_offset(4i8, 0u8) == 60u8
+
+    let app = default_fixture()
+    app.keys.user_notes = 0u32
+    let w = ui.Scene.open<StudioMsg>(256u64, 1240.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = step_headless(mut w, app, mut sh)
+
+    let kbd_root = ui.Id.root().child("root").child("backdrop").child("body").child("kbd")
+    // White key C3 (bottom half avoids black key overlap): fires NoteDown immediately on .Down.
+    let c3_id = kbd_root.child("bed").child("whites").child("w").index(0u64)
+    let .Some(c3r) = w.rect_of(c3_id) else {
+        assert false
+        return
+    }
+    let wx = c3r.x + c3r.w * 0.5
+    let wy = c3r.y + c3r.h * 0.80
+    send_input(mut w, mut app, .Down { x: wx, y: wy })
+    assert app.last_note_down == 48u8
+    assert keyboard_note_active(app.keys.user_notes, 0u8)
+    send_input(mut w, mut app, .Up { x: wx, y: wy })
+    assert app.last_note_up == 48u8
+    assert !keyboard_note_active(app.keys.user_notes, 0u8)
+
+    // Black key C#3 (index 1 in 21-track grid): top layer captures before white key beneath.
+    let cs3_id = kbd_root.child("bed").child("blacks").child("bk").index(1u64)
+    let .Some(csr) = w.rect_of(cs3_id) else {
+        assert false
+        return
+    }
+    assert csr.w >= MIN_TOUCH_TARGET && csr.h >= MIN_TOUCH_TARGET
+    let (bx, by) = rect_center(csr)
+    send_input(mut w, mut app, .Down { x: bx, y: by })
+    assert app.last_note_down == 49u8
+    send_input(mut w, mut app, .Up { x: bx, y: by })
+    assert app.last_note_up == 49u8
+
+    // Octave Up and Down buttons.
+    let up_id = kbd_root.child("hdr").child("oct").child("oct_up")
+    let .Some(ur) = w.rect_of(up_id) else {
+        assert false
+        return
+    }
+    let (ux, uy) = rect_center(ur)
+    send_input(mut w, mut app, .Down { x: ux, y: uy })
+    send_input(mut w, mut app, .Up { x: ux, y: uy })
+    assert app.keys.base_octave == 4i8
+}
+
+test "oscilloscope stays strictly within canvas stroke and triangle budgets" {
+    let model = ScopeModel {
+        samples: scope_demo_wave(0.6)
+        stems: [0.5, 0.6, 0.7, 0.4, 0.3, 0.8]
+        peak_l: 0.75
+        peak_r: 0.72
+        rms_l: 0.60
+        rms_r: 0.58
+    }
+    let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 360.0, 114.0), 0u64)
+    paint_scope_canvas(mut ctx, 360.0, 114.0, model, .Dark)
+    assert ctx.len() == SCOPE_EXPECTED_STROKES
+    assert ctx.tri_len() == SCOPE_EXPECTED_TRIS
+    assert ctx.len() <= ui.canvas.CTX_STROKES
+    assert ctx.tri_len() <= ui.canvas.CTX_TRIS
+    assert ctx.dropped() == 0u64
+}
+
+test "code drawer actions and frosted onboarding escape dismissal" {
+    let app = default_fixture()
+    app.onboarding.visible = true
+    let w = ui.Scene.open<StudioMsg>(256u64, 1240.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = step_headless(mut w, app, mut sh)
+
+    let sheet_id = ui.Id.root().child("root").child("onboarding").child("sheet")
+    assert w.rect_of(sheet_id) is .Some(_)
+
+    // Escape dismisses onboarding overlay.
+    send_input(mut w, mut app, .Key { key: ui.KeyIn.Escape })
+    assert !app.onboarding.visible
+    let _ = step_headless(mut w, app, mut sh)
+    assert w.rect_of(sheet_id) is .None
+
+    // Code drawer Copy, Export, and Toggle buttons.
+    let code_hdr = ui.Id.root().child("root").child("backdrop").child("body").child("code").child("hdr")
+    let .Some(cpr) = w.rect_of(code_hdr.child("actions").child("copy")) else {
+        assert false
+        return
+    }
+    let (cpx, cpy) = rect_center(cpr)
+    send_input(mut w, mut app, .Down { x: cpx, y: cpy })
+    send_input(mut w, mut app, .Up { x: cpx, y: cpy })
+    assert app.code.copied && app.copy_count == 1u32
+
+    let .Some(exr) = w.rect_of(code_hdr.child("actions").child("export")) else {
+        assert false
+        return
+    }
+    let (exx, exy) = rect_center(exr)
+    send_input(mut w, mut app, .Down { x: exx, y: exy })
+    send_input(mut w, mut app, .Up { x: exx, y: exy })
+    assert app.export_count == 1u32
+
+    let .Some(tgr) = w.rect_of(code_hdr.child("lead").child("toggle")) else {
+        assert false
+        return
+    }
+    let (tgx, tgy) = rect_center(tgr)
+    send_input(mut w, mut app, .Down { x: tgx, y: tgy })
+    send_input(mut w, mut app, .Up { x: tgx, y: tgy })
+    assert !app.code.open
+}
+
+test "full studio passes strict layout lint and zero warm-frame heap allocations" {
+    let app = default_fixture()
+    let w = ui.Scene.open<StudioMsg>(512u64, 1260.0, 960.0)
+    let sh = ui.FakeShell {}
+    let _ = step_headless(mut w, app, mut sh)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    assert findings.len() == 0u64
+
+    // Also verify with frosted onboarding overlay visible.
+    let app_ob = default_fixture()
+    app_ob.onboarding.visible = true
+    let w_ob = ui.Scene.open<StudioMsg>(512u64, 1260.0, 960.0)
+    let sh_ob = ui.FakeShell {}
+    let _ = step_headless(mut w_ob, app_ob, mut sh_ob)
+    let ob_findings = ui.lint_layout(w_ob, ui.LayoutLintConfig.strict())
+    assert ob_findings.len() == 0u64
+
+    // Warm-frame zero heap allocation check via ui.Tape.
+    let tape_app = default_fixture()
+    let tape_w = ui.Scene.open<StudioMsg>(512u64, 1260.0, 960.0)
+    let tape_sh = ui.FakeShell {}
+    let tape = ui.Tape {
+        steps: [
+            ui.Input.Tick { now_ns: 16_000_000u64 },
+            ui.Input.Tick { now_ns: 32_000_000u64 },
+            ui.Input.Tick { now_ns: 48_000_000u64 },
+        ]
+    }
+    let run = tape.run_with(
+        mut tape_w,
+        mut tape_app,
+        mut tape_sh,
+        ui.OutlineText { advance: 7.0 },
+        draw_studio,
+        on_studio,
+    )
+    assert run.allocs_from(1u64) == 0u64
+}
+
+test "headless metal retina studio showcase renders crisp png with readable contrast" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, std.sys.SystemEnv } {
+        let win_w: f32 = 1260.0
+        let win_h: f32 = 960.0
+        let sh = ui.Window.open(
+            win_w,
+            win_h,
+            "Pulse — Liquid Glass Studio",
+            ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+        assert sh.is_open()
+        defer sh.close()
+
+        let app = default_fixture()
+        let w = ui.Scene.open<StudioMsg>(512u64, win_w, win_h)
+        let kind = w.step_host_with(app, mut sh, draw_studio)
+        assert !(kind is ui.engine.FrameKind.Idle)
+        let gpu_us = sh.present_offscreen(mut w, kind, false)
+        assert gpu_us > 0u64
+
+        let psz = sh.pixel_size()
+        assert psz.w == 2520u32 && psz.h == 1920u32
+        let byte_len = psz.w.to_u64() * psz.h.to_u64() * 4u64
+        let px_buf: buf<u8> = std.buf.filled<u8>(byte_len, 0u8)
+        let read_n = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut px_buf, 0u64, byte_len)
+            sh.read_pixels(mut dst)
+        }
+        assert read_n == byte_len
+
+        // Verify pixels are genuinely rendered (both dark glass tones and glowing accents).
+        let lit_px: u64 = 0u64
+        let stride_step: u64 = 64u64
+        let i: u64 = 0u64
+        while i + 3u64 < byte_len {
+            let b = px_buf.get(i)
+            let g = px_buf.get(i + 1u64)
+            let r = px_buf.get(i + 2u64)
+            if r > 90u8 || g > 90u8 || b > 90u8 {
+                lit_px = lit_px + 1u64
+            }
+            i = i + stride_step
+        }
+        assert lit_px > 500u64
+
+        let env_out = std.sys.Env.var_non_empty("PULSE_SHOWCASE_PNG") ?? "/tmp/pulse-ui-showcase.png"
+        assert sh.screenshot(env_out)
+
+        let contrast_findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast_pixels(
+            w,
+            px_buf.view_of(),
+            ui.PixelGrid { width: psz.w, height: psz.h, px_per_pt: 2.0, bgra: true },
+            ui.ContrastConfig { theme: .Dark },
+            mut contrast_findings,
+        )
+        assert contrast_findings.len() == 0u64
+
+        let ob_out = std.sys.Env.var_non_empty("PULSE_ONBOARDING_PNG") ?? ""
+        if !ob_out.is_empty() {
+            app.onboarding.visible = true
+            w.invalidate()
+            let ob_kind = w.step_host_with(app, mut sh, draw_studio)
+            let _ = sh.present_offscreen(mut w, ob_kind, false)
+            assert sh.screenshot(ob_out)
+        }
+    }
+}

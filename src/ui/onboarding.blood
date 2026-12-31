@@ -1,0 +1,225 @@
+/// Dismissible frosted Apple Liquid Glass onboarding overlay card using macOS `QUAD_FROST`
+/// backdrop blur, specular overlay rims, SF Symbol quick tips, and Escape key dismissal.
+namespace pulse
+
+/// Actions emitted by `draw_onboarding`.
+@derive(Copy, Eq, Show)
+pub enum OnboardingAction {
+    Dismiss
+}
+
+/// Pure view model for the first-launch frosted Liquid Glass studio welcome card.
+pub struct OnboardingModel {
+    pub visible: bool = true
+    pub title: str = "Welcome to Pulse"
+    pub subtitle: str = "Apple Liquid Glass Desktop Synthesizer in Pure Blood"
+    pub cta_label: str = "Start Playing"
+}
+
+priv struct OnboardingTip {
+    symbol: str
+    heading: str
+    body: str
+    accent: StudioAccent
+}
+
+priv fn draw_tip_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    tip: OnboardingTip,
+    theme: ui.tokens.Theme,
+) {
+    let pal = studio_palette(theme)
+    let acc = accent_color(pal, tip.accent)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if pal.dark { ui.Color.from_rgb(0x1E2636u32, 0.54) } else { ui.Color.from_rgb(0xFFFFFFu32, 0.65) })
+        border: .Some(pal.border_subtle)
+        border_w: 0.65
+        corners: .Squircle
+        radius: RADIUS_WELL
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(acc.with_alpha(if pal.dark { 0.22 } else { 0.16 }))
+        border: .Some(acc.with_alpha(0.45))
+        border_w: 0.65
+        corners: .Squircle
+        radius: RADIUS_CONTROL
+        overlay: true
+        blocks_input: false
+    })
+    let h_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        overlay: true
+    })
+    let b_st = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        overlay: true
+    })
+
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+        v.row("icon_box", ui.Box { style: badge_st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.icon(
+                "sym",
+                tip.symbol,
+                ui.Size.new(16.0, 16.0),
+                ui.IconSpec {
+                    kind: .Symbol
+                    weight: 2u8
+                    pt_size: 14.0
+                    tint: .Color { color: if pal.dark { ui.Color.over_srgb(acc, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.55) } else { acc } }
+                    overlay: true
+                },
+            )
+        }
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("h", tip.heading, h_st)
+            v.text("b", tip.body, b_st)
+        }
+    }
+}
+
+/// Renders the dismissible frosted Liquid Glass onboarding overlay when `model.visible` is true.
+/// Must be called as the last child of a full-window `v.stack` so its modal scrim sits on top.
+pub fn draw_onboarding<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: OnboardingModel,
+    theme: ui.tokens.Theme,
+    map: fn(OnboardingAction) -> Msg,
+) {
+    if !model.visible {
+        return
+    }
+    let pal = studio_palette(theme)
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(pal.scrim_bg)
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets.all(SPACE_XL)
+    })
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(pal.frosted_bg)
+        border: .Some(pal.rim_card)
+        border_w: 0.75
+        corners: .Squircle
+        radius: 20.0
+        glass: .Surface
+        glass_rim: .Some(studio_frosted_rim(theme))
+        frost: 0.90
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: pal.shadow_alpha
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets.all(22.0)
+    })
+    let logo_st = v.style(ui.Style {
+        bg: .Some(pal.accent_crimson.with_alpha(if pal.dark { 0.24 } else { 0.16 }))
+        border: .Some(pal.accent_crimson.with_alpha(0.55))
+        border_w: 0.75
+        corners: .Squircle
+        radius: 12.0
+        overlay: true
+        blocks_input: false
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: font_display(24.0)
+        overlay: true
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        overlay: true
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: font_readout(10.5, .Left)
+        text_trim: .Cap
+        overlay: true
+    })
+
+    v.col(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, map(OnboardingAction.Dismiss))
+        v.col("sheet", ui.Box { style: sheet_st, w: .Fixed { pt: 500.0 }, h: .Hug, gap: SPACE_LG }) { mut v =>
+            v.row("hero", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                v.row("logo", ui.Box { style: logo_st, w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.icon(
+                        "wave",
+                        "waveform",
+                        ui.Size.new(22.0, 22.0),
+                        ui.IconSpec {
+                            kind: .Symbol
+                            weight: 2u8
+                            pt_size: 20.0
+                            tint: .Color { color: if pal.dark { ui.Color.over_srgb(pal.accent_crimson, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.72) } else { pal.accent_crimson } }
+                            overlay: true
+                        },
+                    )
+                }
+                v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("t", model.title, title_st)
+                    v.text("s", model.subtitle, sub_st)
+                }
+            }
+
+            v.col("tips", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                draw_tip_row(
+                    mut v,
+                    "tip_play",
+                    OnboardingTip {
+                        symbol: "pianokeys"
+                        heading: "Play Immediately"
+                        body: "Click the glass keys or press Z-M; hit Space to start the 16-step groovebox."
+                        accent: .Cyan
+                    },
+                    theme,
+                )
+                draw_tip_row(
+                    mut v,
+                    "tip_knobs",
+                    OnboardingTip {
+                        symbol: "dial.medium"
+                        heading: "Precision Rotary Knobs"
+                        body: "Drag vertically to sculpt tone, hold Shift for 4x fine control, double-click to reset."
+                        accent: .Amber
+                    },
+                    theme,
+                )
+                draw_tip_row(
+                    mut v,
+                    "tip_mcp",
+                    OnboardingTip {
+                        symbol: "sparkles"
+                        heading: "Live AI Agent Co-Pilot"
+                        body: "Connect via pulse mcp to watch an agent modulate knobs, program beats, and write Blood patches."
+                        accent: .Violet
+                    },
+                    theme,
+                )
+            }
+
+            v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                v.text("esc", "Press Esc anytime to dismiss", hint_st)
+                glass_button(
+                    mut v,
+                    "start",
+                    model.cta_label,
+                    GlassButtonStyle {
+                        symbol: "play.fill"
+                        tone: .Primary
+                        accent: .Crimson
+                        layer: .Overlay
+                    },
+                    theme,
+                    map(OnboardingAction.Dismiss),
+                )
+            }
+        }
+    }
+}
