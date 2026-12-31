@@ -1,0 +1,88 @@
+name: CI
+
+# Secret-free macOS arm64 verification gate: shell checks, native C23 CoreAudio
+# unit tests (plain + ASan/UBSan), Blood check/lint/dead/style-lint/tests,
+# unsigned Pulse.app bundle build, and installer dry-run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 (C23 audio, Blood lint/test, unsigned Pulse.app)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/*.sh .github/release/*.sh
+          sh -n scripts/install.sh
+
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh macos-arm64
+
+      - name: Verify Metal toolchain
+        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Native C23 CoreAudio host tests (plain and ASan/UBSan)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/coreaudio_tests"
+          xcrun clang -std=c23 -Wall -Wextra -Werror \
+            -Ilibs/pulse_audio/mac \
+            libs/pulse_audio/mac/coreaudio_mac.c \
+            libs/pulse_audio/mac/coreaudio_tests.c \
+            -framework AudioToolbox -framework CoreAudio \
+            -o "$bin"
+          "$bin"
+
+          san="$RUNNER_TEMP/coreaudio_tests_san"
+          xcrun clang -std=c23 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ilibs/pulse_audio/mac \
+            libs/pulse_audio/mac/coreaudio_mac.c \
+            libs/pulse_audio/mac/coreaudio_tests.c \
+            -framework AudioToolbox -framework CoreAudio \
+            -o "$san"
+          "$san"
+
+      - name: Blood check, lint, dead-code, style-lint, and tests
+        run: |
+          set -euo pipefail
+          bash scripts/store.sh check
+          bash scripts/store.sh lint
+          bash scripts/store.sh dead
+          bash scripts/style-lint.sh
+          bash scripts/test.sh
+
+      - name: Build and verify unsigned Pulse.app bundle
+        run: |
+          set -euo pipefail
+          bash scripts/build.sh --release --unsigned
+          plutil -lint -s .build/Pulse.app/Contents/Info.plist
+          codesign --verify --deep --strict .build/Pulse.app
+          ./.build/pulse --version
+
+      - name: Package macOS tarball and verify installer dry-run
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos.sh --skip-build --unsigned --out-dir "$RUNNER_TEMP/dist"
+          sh scripts/install.sh --dry-run

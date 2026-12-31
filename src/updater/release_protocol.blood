@@ -1,0 +1,584 @@
+/// Pure-Blood release version comparison, GitHub Releases JSON parsing, SHA256SUMS lookup,
+/// and update availability protocol. Performs zero network I/O (`caps: []`).
+namespace pulse
+
+/// Semantic Version 2.0.0 tuple (`major.minor.patch[-pre]`). Build metadata is validated and ignored.
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub pre: str = "",
+}
+
+/// Relative precedence between two semantic versions.
+@derive(Copy, Eq, Show)
+pub enum VersionOrder {
+    Older,
+    Equal,
+    Newer,
+}
+
+/// One downloadable artifact attached to a GitHub release.
+@derive(Eq, Show)
+pub struct ReleaseAsset {
+    pub name: str,
+    pub download_url: str,
+    pub size: u64,
+    pub sha256: Option<str> = .None,
+}
+
+/// Parsed metadata from a GitHub Releases API JSON payload.
+@derive(Eq, Show)
+pub struct ReleaseRecord {
+    pub tag: str,
+    pub version: SemVer,
+    pub notes_url: str,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// One verified filename-to-digest line parsed from `SHA256SUMS.txt`.
+@derive(Eq, Show)
+pub struct ChecksumEntry {
+    pub sha256: str,
+    pub filename: str,
+}
+
+/// Failure cause when decoding a GitHub Releases API payload.
+@derive(Copy, Eq, Show)
+pub enum ReleaseParseFailure {
+    MalformedJson,
+    MissingField,
+    InvalidTag,
+    InvalidUrl,
+    InvalidAsset,
+}
+
+/// Reason a candidate release is not offered as an update.
+@derive(Copy, Eq, Show)
+pub enum UpdateSkipReason {
+    DraftRelease,
+    PrereleaseExcluded,
+    MissingAsset,
+    ChecksumMismatch,
+}
+
+/// Outcome of comparing the running Pulse version against a remote release.
+@derive(Eq, Show)
+pub enum UpdateStatus {
+    UpToDate { current: SemVer },
+    Available {
+        current: SemVer,
+        latest: SemVer,
+        asset: ReleaseAsset,
+        sha256: Option<str>,
+        notes_url: str,
+    },
+    Ahead { current: SemVer, latest: SemVer },
+    Skipped { reason: UpdateSkipReason },
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_lower_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_lower_hex(b) || (b >= 'A' && b <= 'F')
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') {
+        a += 1
+    }
+    let b = n
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t' || s.byte(b - 1) == '\r' || s.byte(b - 1) == '\n') {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn lower_ascii_hex(s: str) -> Option<str> {
+    if s.len() != 64 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !is_ascii_hex(b) { return .None }
+        let out_b = if b >= 'A' && b <= 'F' { b + 32u8 } else { b }
+        buf.push_byte(out_b)
+    }
+    (try std.text.from_utf8(buf.into_vec())).ok()
+}
+
+/// Returns `true` when `raw` is a canonical 64-character hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(raw: str) -> bool {
+    if raw.len() != 64 { return false }
+    for i in 0..64 {
+        if !is_ascii_hex(raw.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_numeric_ident(part: str) -> Option<u32> {
+    if part.is_empty() { return .None }
+    if part.len() > 1 && part.byte(0) == '0' { return .None }
+    for i in 0..part.len() {
+        if !is_ascii_digit(part.byte(i)) { return .None }
+    }
+    (try std.num.parse_u32(part)).ok()
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+priv fn valid_prerelease(pre: str) -> bool {
+    if pre.is_empty() { return false }
+    let idents = split_char(pre, '.')
+    for id in idents {
+        if id.is_empty() { return false }
+        let numeric = is_all_digits(id)
+        if numeric && id.len() > 1 && id.byte(0) == '0' { return false }
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if !is_ascii_digit(b) && !is_ascii_alpha(b) && b != '-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_build_meta(meta: str) -> bool {
+    if meta.is_empty() { return false }
+    let idents = split_char(meta, '.')
+    for id in idents {
+        if id.is_empty() { return false }
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if !is_ascii_digit(b) && !is_ascii_alpha(b) && b != '-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Parses a strict SemVer 2.0.0 string with optional leading `v` (e.g. `v0.1.0`, `0.2.0-rc.1`).
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() { return .None }
+    let body = if trimmed.byte(0) == 'v' {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if body.is_empty() { return .None }
+
+    // Strip and validate optional +build metadata.
+    let without_build = match (try body.find("+")).ok() {
+        .Some(idx) => {
+            let meta = body[(idx + 1)..body.len()].clone()
+            if !valid_build_meta(meta) { return .None }
+            body[0..idx].clone()
+        }
+        .None => body,
+    }
+
+    // Split core version and optional -prerelease.
+    let (core_str, pre_str) = match (try without_build.find("-")).ok() {
+        .Some(idx) => {
+            let pre = without_build[(idx + 1)..without_build.len()].clone()
+            if !valid_prerelease(pre) { return .None }
+            (without_build[0..idx].clone(), pre)
+        }
+        .None => (without_build, ""),
+    }
+
+    let parts = split_char(core_str, '.')
+    if parts.len() != 3 { return .None }
+    let major = parse_numeric_ident(parts[0]) ?? return .None
+    let minor = parse_numeric_ident(parts[1]) ?? return .None
+    let patch = parse_numeric_ident(parts[2]) ?? return .None
+    .Some(SemVer { major, minor, patch, pre: pre_str })
+}
+
+/// Formats `v` in canonical `MAJOR.MINOR.PATCH[-pre]` form (without leading `v`).
+pub fn format_semver(v: SemVer) -> str {
+    if v.pre.is_empty() {
+        "${v.major}.${v.minor}.${v.patch}"
+    } else {
+        "${v.major}.${v.minor}.${v.patch}-${v.pre}"
+    }
+}
+
+priv fn compare_u32(a: u32, b: u32) -> VersionOrder {
+    if a < b { return VersionOrder.Older }
+    if a > b { return VersionOrder.Newer }
+    VersionOrder.Equal
+}
+
+priv fn compare_u64(a: u64, b: u64) -> VersionOrder {
+    if a < b { return VersionOrder.Older }
+    if a > b { return VersionOrder.Newer }
+    VersionOrder.Equal
+}
+
+priv fn compare_ascii_lex(a: str, b: str) -> VersionOrder {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return VersionOrder.Older }
+        if ba > bb { return VersionOrder.Newer }
+    }
+    compare_u64(a.len(), b.len())
+}
+
+priv fn compare_numeric_strings(a: str, b: str) -> VersionOrder {
+    let len_ord = compare_u64(a.len(), b.len())
+    if !(len_ord is VersionOrder.Equal) {
+        return len_ord
+    }
+    compare_ascii_lex(a, b)
+}
+
+priv fn compare_prerelease(a: str, b: str) -> VersionOrder {
+    let a_empty = a.is_empty()
+    let b_empty = b.is_empty()
+    if a_empty && b_empty { return VersionOrder.Equal }
+    // A normal release has higher precedence than a pre-release on the same core version.
+    if a_empty { return VersionOrder.Newer }
+    if b_empty { return VersionOrder.Older }
+
+    let a_parts = split_char(a, '.')
+    let b_parts = split_char(b, '.')
+    let min_n = std.num.min(a_parts.len(), b_parts.len())
+    for i in 0..min_n {
+        let pa = a_parts[i].clone()
+        let pb = b_parts[i].clone()
+        let a_num = is_all_digits(pa)
+        let b_num = is_all_digits(pb)
+        let ord = if a_num && b_num {
+            compare_numeric_strings(pa, pb)
+        } else if a_num && !b_num {
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+            VersionOrder.Older
+        } else if !a_num && b_num {
+            VersionOrder.Newer
+        } else {
+            compare_ascii_lex(pa, pb)
+        }
+        if !(ord is VersionOrder.Equal) {
+            return ord
+        }
+    }
+    compare_u64(a_parts.len(), b_parts.len())
+}
+
+/// Compares `a` relative to `b` under SemVer 2.0.0 precedence (`Older` means `a < b`).
+pub fn compare_semver(a: SemVer, b: SemVer) -> VersionOrder {
+    let o_maj = compare_u32(a.major, b.major)
+    if !(o_maj is VersionOrder.Equal) { return o_maj }
+    let o_min = compare_u32(a.minor, b.minor)
+    if !(o_min is VersionOrder.Equal) { return o_min }
+    let o_pat = compare_u32(a.patch, b.patch)
+    if !(o_pat is VersionOrder.Equal) { return o_pat }
+    compare_prerelease(a.pre, b.pre)
+}
+
+/// Canonical macOS arm64 release archive filename for `version`.
+pub fn macos_arm64_asset_name(version: SemVer) -> str {
+    "Pulse-${format_semver(version)}-macos-arm64.tar.gz"
+}
+
+priv fn is_safe_asset_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = is_ascii_alpha(b) || is_ascii_digit(b) || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_https_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 { return false }
+    for i in 8..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    true
+}
+
+priv fn parse_asset_digest(raw: str) -> Option<str> {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.starts_with("sha256:") {
+        return lower_ascii_hex(trimmed[7..trimmed.len()].clone())
+    }
+    lower_ascii_hex(trimmed)
+}
+
+/// Parses a `SHA256SUMS.txt` manifest (`<64-hex>  <filename>` per line).
+/// Malformed lines or unsafe filenames containing path separators are skipped.
+pub fn parse_sha256sums(text: str) -> Vec<ChecksumEntry> {
+    let out: Vec<ChecksumEntry> = []
+    let lines = split_char(text, '\n')
+    for raw_line in lines {
+        let line = trim_ascii_ws(raw_line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.len() <= 65 { continue }
+        let sep = line.byte(64)
+        if sep != ' ' && sep != '\t' { continue }
+        let digest = match lower_ascii_hex(line[0..64].clone()) {
+            .Some(d) => d,
+            .None => continue,
+        }
+        let rest_idx: u64 = 64
+        while rest_idx < line.len() && (line.byte(rest_idx) == ' ' || line.byte(rest_idx) == '\t') {
+            rest_idx += 1
+        }
+        if rest_idx < line.len() && line.byte(rest_idx) == '*' {
+            rest_idx += 1
+        }
+        if rest_idx >= line.len() { continue }
+        let filename = line[rest_idx..line.len()].clone()
+        if !is_safe_asset_filename(filename) { continue }
+        out.push(ChecksumEntry { sha256: digest, filename })
+    }
+    out
+}
+
+/// Looks up the canonical lowercase SHA-256 digest for `filename` in parsed checksum entries.
+pub fn lookup_sha256(entries: [ChecksumEntry], filename: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].filename == filename {
+            return .Some(entries[i].sha256.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_asset_cursor(asset_cur: std.json.Cursor) -> Result<ReleaseAsset, ReleaseParseFailure> {
+    let kind = match (try asset_cur.kind()).ok() {
+        .Some(k) => k,
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    if !(kind is std.json.Kind.Object) {
+        return .Err(ReleaseParseFailure.InvalidAsset)
+    }
+
+    let name = match (try asset_cur.opt_str("name")).ok() {
+        .Some(.Some(s)) => s,
+        .Some(.None) => return .Err(ReleaseParseFailure.InvalidAsset),
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    if !is_safe_asset_filename(name) {
+        return .Err(ReleaseParseFailure.InvalidAsset)
+    }
+
+    let download_url = match (try asset_cur.opt_str("browser_download_url")).ok() {
+        .Some(.Some(s)) => s,
+        .Some(.None) => return .Err(ReleaseParseFailure.InvalidAsset),
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    if !is_safe_https_url(download_url) {
+        return .Err(ReleaseParseFailure.InvalidUrl)
+    }
+
+    let size = match (try asset_cur.opt_u64("size")).ok() {
+        .Some(.Some(v)) => v,
+        .Some(.None) => return .Err(ReleaseParseFailure.InvalidAsset),
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+
+    let sha256: Option<str> = match (try asset_cur.opt_field("digest")).ok() {
+        .Some(.Some(d_cur)) => {
+            let dk = match (try d_cur.kind()).ok() {
+                .Some(k) => k,
+                .None => return .Err(ReleaseParseFailure.MalformedJson),
+            }
+            match dk {
+                std.json.Kind.Null => .None,
+                std.json.Kind.Str => match (try d_cur.as_str()).ok() {
+                    .Some(raw) => match parse_asset_digest(raw) {
+                        .Some(hex) => .Some(hex),
+                        .None => return .Err(ReleaseParseFailure.InvalidAsset),
+                    }
+                    .None => return .Err(ReleaseParseFailure.MalformedJson),
+                }
+                _ => return .Err(ReleaseParseFailure.InvalidAsset),
+            }
+        }
+        .Some(.None) => .None,
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+
+    .Ok(ReleaseAsset { name, download_url, size, sha256 })
+}
+
+/// Parses a GitHub Releases API JSON response object into a validated `ReleaseRecord`.
+pub fn parse_github_release_json(json_text: str) -> Result<ReleaseRecord, ReleaseParseFailure> {
+    let raw = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let root_kind = match (try root.kind()).ok() {
+        .Some(k) => k,
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    if !(root_kind is std.json.Kind.Object) {
+        return .Err(ReleaseParseFailure.MalformedJson)
+    }
+
+    let tag = match (try root.opt_str("tag_name")).ok() {
+        .Some(.Some(s)) => s,
+        .Some(.None) => return .Err(ReleaseParseFailure.MissingField),
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    let version = match parse_semver(tag) {
+        .Some(v) => v,
+        .None => return .Err(ReleaseParseFailure.InvalidTag),
+    }
+
+    let notes_url = match (try root.opt_str("html_url")).ok() {
+        .Some(.Some(s)) => s,
+        .Some(.None) => "",
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    if !notes_url.is_empty() && !is_safe_https_url(notes_url) {
+        return .Err(ReleaseParseFailure.InvalidUrl)
+    }
+
+    let draft = match (try root.bool_or("draft", false)).ok() {
+        .Some(b) => b,
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+    let prerelease = match (try root.bool_or("prerelease", false)).ok() {
+        .Some(b) => b,
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+
+    let assets: Vec<ReleaseAsset> = []
+    match (try root.opt_field("assets")).ok() {
+        .Some(.Some(assets_cur)) => {
+            let ak = match (try assets_cur.kind()).ok() {
+                .Some(k) => k,
+                .None => return .Err(ReleaseParseFailure.MalformedJson),
+            }
+            if !(ak is std.json.Kind.Array) {
+                return .Err(ReleaseParseFailure.InvalidAsset)
+            }
+            let iter = assets_cur
+            while true {
+                let next_el = match (try iter.next_elem()).ok() {
+                    .Some(opt) => opt,
+                    .None => return .Err(ReleaseParseFailure.MalformedJson),
+                }
+                match next_el {
+                    .Some(el_cur) => match parse_asset_cursor(el_cur) {
+                        .Ok(a) => assets.push(a),
+                        .Err(e) => return .Err(e),
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .Some(.None) => (),
+        .None => return .Err(ReleaseParseFailure.MalformedJson),
+    }
+
+    .Ok(ReleaseRecord { tag, version, notes_url, draft, prerelease, assets })
+}
+
+/// Finds an exact filename match in `release.assets`.
+pub fn find_release_asset(release: ReleaseRecord, asset_name: str) -> Option<ReleaseAsset> {
+    for i in 0..release.assets.len() {
+        if release.assets[i].name == asset_name {
+            return .Some(release.assets[i].clone())
+        }
+    }
+    .None
+}
+
+/// Decides whether `release` is an applicable update for `current`.
+/// When `sha256sums_text` is provided, the target macOS arm64 archive must appear in `SHA256SUMS.txt`
+/// and agree with any GitHub asset `digest` field.
+pub fn check_update(
+    current: SemVer,
+    release: ReleaseRecord,
+    sha256sums_text: Option<str>,
+    allow_prerelease: bool,
+) -> UpdateStatus {
+    if release.draft {
+        return UpdateStatus.Skipped { reason: UpdateSkipReason.DraftRelease }
+    }
+    let is_pre = release.prerelease || !release.version.pre.is_empty()
+    if is_pre && !allow_prerelease {
+        return UpdateStatus.Skipped { reason: UpdateSkipReason.PrereleaseExcluded }
+    }
+
+    match compare_semver(current, release.version) {
+        VersionOrder.Equal => UpdateStatus.UpToDate { current: current.clone() },
+        VersionOrder.Newer => UpdateStatus.Ahead { current: current.clone(), latest: release.version.clone() },
+        VersionOrder.Older => {
+            let expected_name = macos_arm64_asset_name(release.version)
+            let asset = match find_release_asset(release, expected_name) {
+                .Some(a) => a,
+                .None => return UpdateStatus.Skipped { reason: UpdateSkipReason.MissingAsset },
+            }
+
+            let resolved_sha: Option<str> = match sha256sums_text {
+                .Some(sums) => {
+                    let entries = parse_sha256sums(sums)
+                    let from_sums = match lookup_sha256(entries.view_of(), expected_name) {
+                        .Some(h) => h,
+                        .None => return UpdateStatus.Skipped { reason: UpdateSkipReason.ChecksumMismatch },
+                    }
+                    if asset.sha256 is .Some(from_api) {
+                        if from_api != from_sums {
+                            return UpdateStatus.Skipped { reason: UpdateSkipReason.ChecksumMismatch }
+                        }
+                    }
+                    .Some(from_sums)
+                }
+                .None => asset.sha256.clone(),
+            }
+
+            UpdateStatus.Available {
+                current: current.clone(),
+                latest: release.version.clone(),
+                asset,
+                sha256: resolved_sha,
+                notes_url: release.notes_url.clone(),
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
 {
   "lexicon": true,
-  "allow": []
+  "allow": ["unwired_export"]
 }
