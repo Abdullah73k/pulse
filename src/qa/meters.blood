@@ -35,7 +35,7 @@ priv fn band_edge_hz(edge_idx: u64) -> f64 {
 }
 
 /// Geometric center frequency (Hz) of logarithmic spectrum band `band` (`0..32`).
-pub fn spectrum_band_center_hz(band: u64) -> f32 {
+priv fn spectrum_band_center_hz(band: u64) -> f32 {
     let b = if band >= SPECTRUM_BANDS { SPECTRUM_BANDS - 1 } else { band }
     let lo = band_edge_hz(b)
     let hi = band_edge_hz(b + 1)
@@ -43,7 +43,7 @@ pub fn spectrum_band_center_hz(band: u64) -> f32 {
 }
 
 /// Maps a frequency in Hz to its logarithmic band index (`0..32`).
-pub fn spectrum_band_for_hz(hz: f32) -> u64 {
+priv fn spectrum_band_for_hz(hz: f32) -> u64 {
     if !std.f32.is_finite(hz) || hz <= SPECTRUM_MIN_HZ { return 0 }
     if hz >= SPECTRUM_MAX_HZ { return SPECTRUM_BANDS - 1 }
     let ratio = std.f64.ln(hz.to_f64() / SPECTRUM_MIN_HZ.to_f64())
@@ -143,7 +143,7 @@ pub fn analyze_spectrum_mono(samples: [f32], sample_rate: u32 = audio.SR) -> [f3
 }
 
 /// Computes 32 logarithmic FFT spectrum band heights in `[0.0, 1.0]` from the tail of stereo `buf`.
-pub fn analyze_spectrum_buffer(buf: audio.Buffer) -> [f32; 32] {
+priv fn analyze_spectrum_buffer(buf: audio.Buffer) -> [f32; 32] {
     let frames = buf.frames()
     if frames == 0 { return [0.0; 32] }
     let width = if frames < SPECTRUM_FFT_N { frames } else { SPECTRUM_FFT_N }
@@ -158,7 +158,7 @@ pub fn analyze_spectrum_buffer(buf: audio.Buffer) -> [f32; 32] {
 }
 
 /// Returns a complete JSON-serializable `SpectrumSnapshot` for the tail of stereo `buf`.
-pub fn spectrum_snapshot_from_buffer(buf: audio.Buffer) -> SpectrumSnapshot {
+priv fn spectrum_snapshot_from_buffer(buf: audio.Buffer) -> SpectrumSnapshot {
     let frames = buf.frames()
     let width = if frames < SPECTRUM_FFT_N { frames } else { SPECTRUM_FFT_N }
     let start = frames - width
@@ -178,7 +178,7 @@ pub fn spectrum_snapshot_from_buffer(buf: audio.Buffer) -> SpectrumSnapshot {
     SpectrumSnapshot { bands, peaks, centroid_hz: centroid, peak_hz }
 }
 
-pub fn SpectrumSmoother.new() -> SpectrumSmoother {
+priv fn spectrum_smoother_new() -> SpectrumSmoother {
     SpectrumSmoother {
         bands: [0.0; 32]
         peaks: [0.0; 32]
@@ -186,7 +186,7 @@ pub fn SpectrumSmoother.new() -> SpectrumSmoother {
     }
 }
 
-pub fn SpectrumSmoother.reset(mut sm: SpectrumSmoother) {
+priv fn spectrum_smoother_reset(mut sm: SpectrumSmoother) {
     for i in 0..SPECTRUM_BANDS {
         sm.bands[i] = 0.0
         sm.peaks[i] = 0.0
@@ -233,12 +233,12 @@ priv fn smooth_spectrum_step(mut sm: SpectrumSmoother, raw: [f32; 32], dt_sec: f
 }
 
 /// Advances the smoothed band bars and peak-hold markers by `dt_sec` with zero heap allocations.
-pub fn SpectrumSmoother.update(mut sm: SpectrumSmoother, raw: [f32; 32], dt_sec: f32) {
+priv fn spectrum_smoother_update(mut sm: SpectrumSmoother, raw: [f32; 32], dt_sec: f32) {
     smooth_spectrum_step(mut sm, raw, dt_sec)
 }
 
 /// Copies the smoother's current bands and peak-hold values into a JSON-serializable `SpectrumSnapshot`.
-pub fn SpectrumSmoother.to_snapshot(
+priv fn spectrum_smoother_to_snapshot(
     sm: SpectrumSmoother,
     centroid_hz: f32 = 0.0,
     peak_hz: f32 = 0.0,
@@ -252,6 +252,6 @@ pub fn SpectrumSmoother.to_snapshot(
     SpectrumSnapshot { bands, peaks, centroid_hz, peak_hz }
 }
 
-pub fn SpectrumSnapshot.to_json(snap: SpectrumSnapshot) -> str {
+priv fn spectrum_snapshot_to_json(snap: SpectrumSnapshot) -> str {
     std.json.encode<SpectrumSnapshot>(snap)
 }

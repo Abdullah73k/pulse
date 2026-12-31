@@ -242,7 +242,7 @@ pub struct GlassButtonStyle {
 }
 
 /// Consistent section header row: tinted SF Symbol + semibold section title + optional right readout.
-pub fn glass_section_header<Msg>(
+priv fn glass_section_header<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     header: GlassHeader,

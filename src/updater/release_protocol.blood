@@ -122,7 +122,7 @@ priv fn lower_ascii_hex(s: str) -> Option<str> {
 }
 
 /// Returns `true` when `raw` is a canonical 64-character hexadecimal SHA-256 digest.
-pub fn is_valid_sha256_hex(raw: str) -> bool {
+priv fn is_valid_sha256_hex(raw: str) -> bool {
     if raw.len() != 64 { return false }
     for i in 0..64 {
         if !is_ascii_hex(raw.byte(i)) { return false }

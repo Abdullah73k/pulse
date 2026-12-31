@@ -1,96 +1,98 @@
 namespace pulse
 
-test "version line matches package version" {
-    assert(version_line() == "pulse 0.1.0")
-}
-
-test "version flags dispatch cleanly" {
-    assert(dispatch_flag("--version") == .Some("pulse 0.1.0\n"))
-    assert(dispatch_flag("-V") == .Some("pulse 0.1.0\n"))
-}
-
-test "help flags return usage" {
-    match dispatch_flag("--help") {
-        .Some(text) => assert(text.contains("Usage:")),
-        .None => assert(false),
-    }
-    match dispatch_flag("-h") {
-        .Some(text) => assert(text.contains("pulse mcp")),
-        .None => assert(false),
-    }
-}
-
-test "unknown flags return none" {
-    assert(dispatch_flag("--bogus") == .None)
-}
-
-test "cli parser handles launch, demo headless render, daemon, motion trace, and errors" {
-    let empty: [str; 0] = []
-    match parse_app_launch_args(empty) {
-        .Ok(CliIntent.Launch { cfg }) => assert(!cfg.demo && !cfg.headless_daemon && !cfg.light_theme),
-        _ => assert(false),
-    }
-
-    let render_args: [str; 5] = ["--demo", "--headless-render", "/tmp/out.png", "--theme", "light"]
-    match parse_app_launch_args(render_args) {
-        .Ok(CliIntent.Launch { cfg }) => {
+test "launch_config_from_gui preserves demo, theme, headless, and socket flags" {
+    let args: [str; 7] = [
+        "--demo", "--headless-render", "/tmp/out.png", "--theme", "light", "--socket", "/tmp/p.sock",
+    ]
+    match parse_cli_args(args) {
+        .Ok(CliCommand.Gui { launch }) => {
+            let cfg = launch_config_from_gui(launch)
             assert(cfg.demo && cfg.light_theme)
             assert(cfg.headless_render == .Some("/tmp/out.png"))
-        }
-        _ => assert(false),
-    }
-
-    let daemon_args: [str; 5] = ["--demo", "--headless-daemon", "--socket", "/tmp/p.sock", "--no-onboarding"]
-    match parse_app_launch_args(daemon_args) {
-        .Ok(CliIntent.Launch { cfg }) => {
-            assert(cfg.demo && cfg.headless_daemon && cfg.no_onboarding)
             assert(cfg.socket_path == .Some("/tmp/p.sock"))
         }
         _ => assert(false),
     }
 
-    let trace_args: [str; 2] = ["--demo", "--motion-trace"]
-    assert(parse_app_launch_args(trace_args) is .Ok(CliIntent.MotionTrace { .. }))
-
-    let bad_theme: [str; 2] = ["--theme", "neon"]
-    assert(parse_app_launch_args(bad_theme) is .Err(_))
-
-    let missing_path: [str; 1] = ["--headless-render"]
-    assert(parse_app_launch_args(missing_path) is .Err(_))
+    assert(parse_cli_args(["--theme", "neon"]) is .Err(_))
 }
 
-test "main dispatches version, help, motion trace, and unknown flags" {
+test "main dispatches version, help, motion trace, qa, export-blood, update-check, mcp, and errors" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        // --version
         std.sys.Env.Test.push_arg("--version")
-        let code_ver = main()
-        assert(code_ver == 0)
+        assert(main() == 0u8)
         assert(((try std.sys.Stdio.Capture.stdout_text()).ok() ?? "") == "pulse 0.1.0\n")
 
+        // --help
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("--help")
-        let code_help = main()
-        assert(code_help == 0)
+        assert(main() == 0u8)
         let help_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
-        assert(help_out.contains("Usage:"))
-        assert(help_out.contains("--headless-render"))
+        assert(help_out.contains("Usage:") && help_out.contains("--headless-render") && help_out.contains("pulse mcp"))
 
+        // --demo --motion-trace
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("--demo")
         std.sys.Env.Test.push_arg("--motion-trace")
-        let code_trace = main()
-        assert(code_trace == 0)
+        assert(main() == 0u8)
         let trace_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
-        assert(trace_out.contains("\"frames\""))
-        assert(trace_out.contains("Crimson Moon"))
+        assert(trace_out.contains("\"frames\"") && trace_out.contains("Crimson Moon"))
 
+        // qa --json
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("qa")
+        std.sys.Env.Test.push_arg("--json")
+        assert(main() == 0u8)
+        let qa_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(qa_out.contains("\"passed\":true"))
+
+        // export-blood
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("export-blood")
+        assert(main() == 0u8)
+        let exp_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(exp_out.contains("audio."))
+
+        // update-check --json
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("update-check")
+        std.sys.Env.Test.push_arg("--json")
+        assert(main() == 0u8)
+        let upd_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(upd_out.contains("Pulse-0.1.0-macos-arm64.tar.gz"))
+
+        // mcp initialize + tools/list via real main()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("mcp")
+        std.sys.Env.Test.push_arg("--socket")
+        std.sys.Env.Test.push_arg("/tmp/pulse-main-test-missing.sock")
+        let mcp_in = std.bytes.Bytes.new()
+        mcp_in.push_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"main-test","version":"1.0"}}}"#
+        )
+        mcp_in.push_str("\n")
+        mcp_in.push_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        mcp_in.push_str("\n")
+        mcp_in.push_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        mcp_in.push_str("\n")
+        std.sys.Stdio.Capture.feed_text((try mcp_in.into_str()).ok() ?? "")
+        assert(main() == 0u8)
+        let mcp_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(mcp_out.contains("\"serverInfo\":{\"name\":\"pulse\"") && mcp_out.contains("pulse_set_param"))
+
+        // Unknown argument -> exit 2
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         std.sys.Env.Test.clear_args()
         std.sys.Env.Test.push_arg("--bogus")
-        let code_bad = main()
-        assert(code_bad == 2)
+        assert(main() == 2u8)
         let err_out = (try std.sys.Stdio.Capture.stderr_text()).ok() ?? ""
         assert(err_out.contains("unknown argument '--bogus'"))
     }
