@@ -28,7 +28,7 @@ priv fn dispatch_flag(arg: str) -> Option<str> {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    let first = std.sys.Env.arg(1)
+    let first = std.sys.Env.arg(0)
     if first is .Some(arg) {
         if dispatch_flag(arg) is .Some(output) {
             write_stdout(output)

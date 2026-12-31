@@ -140,15 +140,6 @@ priv fn strip_line_comment(line: str) -> str {
     trim_ascii(line)
 }
 
-priv fn matches_at(s: str, pos: u64, needle: str) -> bool {
-    let m = needle.len()
-    if pos + m > s.len() { return false }
-    for i in 0..m {
-        if s.byte(pos + i) != needle.byte(i) { return false }
-    }
-    true
-}
-
 priv fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
     (try s.find_from(needle, from)).ok()
 }
@@ -168,30 +159,53 @@ priv fn contains_word(s: str, word: str) -> bool {
     false
 }
 
-priv fn has_in_provide_block(code: str, needle: str, word_end: bool) -> bool {
-    let pos: u64 = 0
+/// Collects text inside `provide { ... }` header blocks on `code`, updating `depth` across lines.
+priv fn collect_provide_headers(code: str, mut depth: i64) -> Vec<str> {
+    let headers: Vec<str> = []
     let n = code.len()
-    while find_sub(code, "provide {", pos) is .Some(idx) {
-        let start = idx + 9
-        let end = start
-        while end < n && code.byte(end) != '}' {
-            end += 1
+    let pos: u64 = 0
+
+    while pos < n {
+        if depth == 0 {
+            let hit = find_sub(code, "provide {", pos) ?? break
+            depth = 1
+            pos = hit + 9
         }
-        let body = code[start..end].clone()
-        let bpos: u64 = 0
-        while find_sub(body, needle, bpos) is .Some(hit) {
-            if !word_end {
-                return true
+        let seg_start = pos
+        let in_str = false
+        let esc = false
+        while pos < n && depth > 0 {
+            let b = code.byte(pos)
+            if in_str {
+                if esc {
+                    esc = false
+                } else if b == '\\' {
+                    esc = true
+                } else if b == '"' {
+                    in_str = false
+                }
+            } else {
+                if b == '"' {
+                    in_str = true
+                } else if b == '{' {
+                    depth += 1
+                } else if b == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        headers.push(code[seg_start..pos].clone())
+                        pos += 1
+                        break
+                    }
+                }
             }
-            let after = hit + needle.len()
-            if after == body.len() || !is_word_byte(body.byte(after)) {
-                return true
-            }
-            bpos = hit + 1
+            pos += 1
         }
-        pos = idx + 1
+        if depth > 0 {
+            headers.push(code[seg_start..n].clone())
+            break
+        }
     }
-    false
+    headers
 }
 
 priv fn strip_vis_prefix(trimmed: str) -> str {
@@ -293,6 +307,7 @@ priv fn check_blood_file(mut st: LintCounts, path: str) needs { std.sys.Fs, std.
     }
 
     let enum_depth: i64 = 0
+    let provide_depth: i64 = 0
     let pending_budget = false
     for idx in 0..line_count {
         let lineno = idx + 1
@@ -335,11 +350,14 @@ priv fn check_blood_file(mut st: LintCounts, path: str) needs { std.sys.Fs, std.
             }
 
             if path.starts_with("src/") && !is_main_root && !is_test {
-                if has_in_provide_block(code, ".Live", false) {
-                    report(mut st, path, lineno, "do not provide a '.Live' service inline inside src/; wire via AppServices in src/main.blood")
-                }
-                if has_in_provide_block(code, "AppLive", true) || has_in_provide_block(code, "AppDemo", true) {
-                    report(mut st, path, lineno, "provide AppLive/AppDemo only in src/main.blood")
+                let headers = collect_provide_headers(code, mut provide_depth)
+                for header in headers {
+                    if header.contains(".Live") {
+                        report(mut st, path, lineno, "do not provide a '.Live' service inline inside src/; wire via AppServices in src/main.blood")
+                    }
+                    if contains_word(header, "AppLive") || contains_word(header, "AppDemo") {
+                        report(mut st, path, lineno, "provide AppLive/AppDemo only in src/main.blood")
+                    }
                 }
             }
 
