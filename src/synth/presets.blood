@@ -1,0 +1,443 @@
+/// Curated studio synthesizer presets (10 voices spanning all 6 engines) and
+/// 4 expressive 16-step groovebox patterns.
+namespace pulse
+
+pub const PRESET_COUNT: u64 = 10
+pub const PATTERN_COUNT: u64 = 4
+
+/// Named synthesizer preset bundled with Pulse.
+@derive(Eq, Show)
+pub struct PresetEntry {
+    pub name: str
+    pub category: str
+    pub description: str
+    pub params: SynthParams
+}
+
+pub fn preset_count() -> u64 { PRESET_COUNT }
+
+/// Returns the curated preset at `idx` (`0..PRESET_COUNT`, wrapped safely).
+pub fn preset_at(idx: u64) -> PresetEntry {
+    match idx % PRESET_COUNT {
+        0 => PresetEntry {
+            name: "Crimson Moon"
+            category: "Analog Pad"
+            description: "Lush dark dual-oscillator brass pad with ladder bloom, Solina chorus, and deep cavern reverb."
+            params: SynthParams {
+                engine: .Analog
+                preset_name: "Crimson Moon"
+                osc_shape: 0.0
+                detune: 11.5
+                sub_level: 0.34
+                unison: 4.0
+                noise: 0.025
+                glide_ms: 18.0
+                cutoff_hz: 780.0
+                resonance: 0.30
+                drive: 1.55
+                filter_env: 2.75
+                attack_ms: 120.0
+                decay_ms: 620.0
+                sustain: 0.78
+                release_ms: 780.0
+                lfo_rate_hz: 0.55
+                lfo_depth: 0.24
+                drift: 0.52
+                chorus_mix: 0.44
+                delay_mix: 0.24
+                delay_feedback: 0.38
+                reverb_mix: 0.42
+                reverb_decay: 3.4
+                warmth: 0.42
+                master_gain: 0.84
+            }
+        }
+        1 => PresetEntry {
+            name: "Midnight Glass"
+            category: "FM Pluck"
+            description: "Crystalline 4-operator FM glassy arpeggio pluck with ping-pong tape echo and airy tail."
+            params: SynthParams {
+                engine: .Fm
+                preset_name: "Midnight Glass"
+                osc_shape: 0.0
+                detune: 6.0
+                sub_level: 0.0
+                unison: 1.0
+                noise: 0.0
+                glide_ms: 0.0
+                cutoff_hz: 4200.0
+                resonance: 0.22
+                drive: 1.05
+                filter_env: 1.6
+                attack_ms: 2.0
+                decay_ms: 340.0
+                sustain: 0.14
+                release_ms: 420.0
+                lfo_rate_hz: 3.2
+                lfo_depth: 0.12
+                drift: 0.18
+                chorus_mix: 0.24
+                delay_mix: 0.34
+                delay_feedback: 0.42
+                reverb_mix: 0.40
+                reverb_decay: 2.8
+                warmth: 0.22
+                master_gain: 0.86
+            }
+        }
+        2 => PresetEntry {
+            name: "Juno Velvet"
+            category: "Analog Strings"
+            description: "Silky PWM pulse and saw strings bathed in Juno-style 3-phase ensemble chorus."
+            params: SynthParams {
+                engine: .Analog
+                preset_name: "Juno Velvet"
+                osc_shape: 1.0
+                detune: 6.5
+                sub_level: 0.32
+                unison: 2.0
+                noise: 0.015
+                glide_ms: 0.0
+                cutoff_hz: 1680.0
+                resonance: 0.18
+                drive: 1.20
+                filter_env: 1.45
+                attack_ms: 85.0
+                decay_ms: 440.0
+                sustain: 0.84
+                release_ms: 600.0
+                lfo_rate_hz: 0.72
+                lfo_depth: 0.36
+                drift: 0.40
+                chorus_mix: 0.62
+                delay_mix: 0.16
+                delay_feedback: 0.28
+                reverb_mix: 0.34
+                reverb_decay: 2.6
+                warmth: 0.34
+                master_gain: 0.84
+            }
+        }
+        3 => PresetEntry {
+            name: "Moog Sub Pulse"
+            category: "Analog Bass"
+            description: "Punchy dual-saw plus -1 octave square sub through a driven 4-pole nonlinear ZDF ladder."
+            params: SynthParams {
+                engine: .Analog
+                preset_name: "Moog Sub Pulse"
+                osc_shape: 0.0
+                detune: 7.0
+                sub_level: 0.62
+                unison: 1.0
+                noise: 0.012
+                glide_ms: 22.0
+                cutoff_hz: 410.0
+                resonance: 0.36
+                drive: 2.25
+                filter_env: 3.35
+                attack_ms: 3.0
+                decay_ms: 195.0
+                sustain: 0.68
+                release_ms: 150.0
+                lfo_rate_hz: 4.8
+                lfo_depth: 0.06
+                drift: 0.22
+                chorus_mix: 0.10
+                delay_mix: 0.10
+                delay_feedback: 0.24
+                reverb_mix: 0.12
+                reverb_decay: 1.2
+                warmth: 0.56
+                master_gain: 0.88
+            }
+        }
+        4 => PresetEntry {
+            name: "CS-80 Horizon"
+            category: "Cinema Brass"
+            description: "Wide 4-voice unison vintage cinema brass with slow expressive bloom and warm tape drift."
+            params: SynthParams {
+                engine: .Analog
+                preset_name: "CS-80 Horizon"
+                osc_shape: 0.0
+                detune: 13.0
+                sub_level: 0.28
+                unison: 4.0
+                noise: 0.025
+                glide_ms: 8.0
+                cutoff_hz: 560.0
+                resonance: 0.26
+                drive: 1.50
+                filter_env: 2.85
+                attack_ms: 170.0
+                decay_ms: 680.0
+                sustain: 0.78
+                release_ms: 920.0
+                lfo_rate_hz: 4.6
+                lfo_depth: 0.20
+                drift: 0.66
+                chorus_mix: 0.38
+                delay_mix: 0.22
+                delay_feedback: 0.36
+                reverb_mix: 0.46
+                reverb_decay: 4.2
+                warmth: 0.48
+                master_gain: 0.82
+            }
+        }
+        5 => PresetEntry {
+            name: "FM Crystal Bell"
+            category: "FM Bell"
+            description: "Inharmonic Three-to-One 4-operator metallic bell chime with shimmering cathedral decay."
+            params: SynthParams {
+                engine: .Fm
+                preset_name: "FM Crystal Bell"
+                osc_shape: 1.0
+                detune: 4.0
+                sub_level: 0.0
+                unison: 1.0
+                noise: 0.0
+                glide_ms: 0.0
+                cutoff_hz: 7800.0
+                resonance: 0.42
+                drive: 1.00
+                filter_env: 2.0
+                attack_ms: 1.5
+                decay_ms: 950.0
+                sustain: 0.08
+                release_ms: 1400.0
+                lfo_rate_hz: 2.1
+                lfo_depth: 0.10
+                drift: 0.20
+                chorus_mix: 0.28
+                delay_mix: 0.36
+                delay_feedback: 0.48
+                reverb_mix: 0.56
+                reverb_decay: 5.2
+                warmth: 0.18
+                master_gain: 0.82
+            }
+        }
+        6 => PresetEntry {
+            name: "Cathedral Choir"
+            category: "Vocal Choir"
+            description: "5-formant SATB choir morphing A to O with delayed singer vibrato and huge FDN space."
+            params: SynthParams {
+                engine: .Choir
+                preset_name: "Cathedral Choir"
+                osc_shape: 0.0
+                detune: 9.0
+                sub_level: 0.15
+                unison: 4.0
+                noise: 0.14
+                glide_ms: 35.0
+                cutoff_hz: 2800.0
+                resonance: 0.20
+                drive: 1.10
+                filter_env: 0.8
+                attack_ms: 140.0
+                decay_ms: 520.0
+                sustain: 0.88
+                release_ms: 680.0
+                lfo_rate_hz: 5.2
+                lfo_depth: 0.32
+                drift: 0.42
+                chorus_mix: 0.36
+                delay_mix: 0.18
+                delay_feedback: 0.30
+                reverb_mix: 0.62
+                reverb_decay: 5.8
+                warmth: 0.30
+                master_gain: 0.86
+            }
+        }
+        7 => PresetEntry {
+            name: "Hyper Chiptune"
+            category: "8-Bit Lead"
+            description: "Biting NES 2A03 25% pulse wave with snappy arcade envelope and subtle tape punch."
+            params: SynthParams {
+                engine: .Chiptune
+                preset_name: "Hyper Chiptune"
+                osc_shape: 0.0
+                detune: 2.0
+                sub_level: 0.20
+                unison: 1.0
+                noise: 0.0
+                glide_ms: 6.0
+                cutoff_hz: 9600.0
+                resonance: 0.15
+                drive: 1.35
+                filter_env: 1.0
+                attack_ms: 2.0
+                decay_ms: 140.0
+                sustain: 0.66
+                release_ms: 85.0
+                lfo_rate_hz: 6.0
+                lfo_depth: 0.18
+                drift: 0.08
+                chorus_mix: 0.14
+                delay_mix: 0.26
+                delay_feedback: 0.36
+                reverb_mix: 0.18
+                reverb_decay: 1.4
+                warmth: 0.32
+                master_gain: 0.84
+            }
+        }
+        8 => PresetEntry {
+            name: "Tectonic Reese"
+            category: "Reese Bass"
+            description: "Phase-locked mono sine sub under four stereo-beating PolyBLEP saws and nonlinear ladder."
+            params: SynthParams {
+                engine: .Reese
+                preset_name: "Tectonic Reese"
+                osc_shape: 0.0
+                detune: 16.0
+                sub_level: 0.85
+                unison: 4.0
+                noise: 0.01
+                glide_ms: 65.0
+                cutoff_hz: 460.0
+                resonance: 0.32
+                drive: 2.40
+                filter_env: 2.10
+                attack_ms: 8.0
+                decay_ms: 320.0
+                sustain: 0.85
+                release_ms: 260.0
+                lfo_rate_hz: 0.8
+                lfo_depth: 0.15
+                drift: 0.20
+                chorus_mix: 0.12
+                delay_mix: 0.08
+                delay_feedback: 0.20
+                reverb_mix: 0.16
+                reverb_decay: 1.8
+                warmth: 0.62
+                master_gain: 0.86
+            }
+        }
+        _ => PresetEntry {
+            name: "Nylon Harpsichord"
+            category: "Physical Pluck"
+            description: "Sub-cent Karplus-Strong physical plucked string with bright bridge comb notch."
+            params: SynthParams {
+                engine: .Pluck
+                preset_name: "Nylon Harpsichord"
+                osc_shape: 0.0
+                detune: 4.0
+                sub_level: 0.0
+                unison: 1.0
+                noise: 0.0
+                glide_ms: 0.0
+                cutoff_hz: 5400.0
+                resonance: 0.20
+                drive: 1.05
+                filter_env: 1.2
+                attack_ms: 1.5
+                decay_ms: 480.0
+                sustain: 0.25
+                release_ms: 360.0
+                lfo_rate_hz: 1.2
+                lfo_depth: 0.05
+                drift: 0.14
+                chorus_mix: 0.18
+                delay_mix: 0.24
+                delay_feedback: 0.34
+                reverb_mix: 0.36
+                reverb_decay: 2.4
+                warmth: 0.26
+                master_gain: 0.88
+            }
+        }
+    }
+}
+
+/// Looks up a curated preset by name (case- and separator-insensitive).
+pub fn preset_by_name(raw: str) -> Option<PresetEntry> {
+    let want = normalize_key(raw)
+    for i in 0..PRESET_COUNT {
+        let entry = preset_at(i)
+        if normalize_key(entry.name) == want {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+/// Returns the ordered list of all curated preset names.
+pub fn preset_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(PRESET_COUNT)
+    for i in 0..PRESET_COUNT {
+        let entry = preset_at(i)
+        out.push(move entry.name)
+    }
+    out
+}
+
+pub fn pattern_count() -> u64 { PATTERN_COUNT }
+
+/// Returns one of 4 curated 16-step studio groovebox patterns.
+pub fn pattern_at(idx: u64) -> SequencerPattern {
+    match idx % PATTERN_COUNT {
+        0 => SequencerPattern {
+            name: "Midnight Pulse"
+            bpm: 122.0
+            swing_pct: 54.0
+            root_pc: 2u8
+            scale: .Minor
+            kick: drum_steps_from_str("X..x..x...x.x...", "9..7..8...6.8...")
+            rim: drum_steps_from_str("....X.......x...", "....8.......7...")
+            clap: drum_steps_from_str("....x.......X...", "....6.......8...")
+            hat: drum_steps_from_str("x.x.x.X.x.x.x.X.", "7464748474647484")
+            synth: synth_steps_from_str("1~..5..31~..7.5.", "9...7..68...8.6.", 2i32)
+        }
+        1 => SequencerPattern {
+            name: "Crimson Arpeggio"
+            bpm: 114.0
+            swing_pct: 56.0
+            root_pc: 2u8
+            scale: .Phrygian
+            kick: drum_steps_from_str("X...x...X...x..o", "9...7...9...7..5")
+            rim: drum_steps_from_str("........X.....o.", "........9.....5.")
+            clap: drum_steps_from_str("....x.......X...", "....7.......8...")
+            hat: drum_steps_from_str("x.o.x.o.x.o.x.X.", "6.4.7.4.6.4.7.8.")
+            synth: synth_steps_from_str("1.2.5.1.6.5.2.1.", "9.7.8.7.9.7.8.6.", 3i32)
+        }
+        2 => SequencerPattern {
+            name: "Velvet Garage"
+            bpm: 128.0
+            swing_pct: 61.0
+            root_pc: 5u8
+            scale: .Minor
+            kick: drum_steps_from_str("X.....x...x.....", "9.....8...7.....")
+            rim: drum_steps_from_str("....X..o....X...", "....9..5....8...")
+            clap: drum_steps_from_str("....x.......x..o", "....7.......7..4")
+            hat: drum_steps_from_str("..x.o.X...x.o.X.", "..7.4.8...7.4.8.")
+            synth: synth_steps_from_str("1~.3..5~..7.5.3.", "8..7..9...8.7.6.", 3i32)
+        }
+        _ => SequencerPattern {
+            name: "Arcade Rush"
+            bpm: 142.0
+            swing_pct: 50.0
+            root_pc: 9u8
+            scale: .Minor
+            kick: drum_steps_from_str("X...x...X...x...", "9...8...9...8...")
+            rim: drum_steps_from_str("....X.......X...", "....8.......9...")
+            clap: drum_steps_from_str("............X.o.", "............8.5.")
+            hat: drum_steps_from_str("x.x.x.x.x.x.x.X.", "7575757575757595")
+            synth: synth_steps_from_str("1.3.5.8.7.5.3.5.", "9.7.8.9.8.7.8.7.", 4i32)
+        }
+    }
+}
+
+/// Looks up a curated 16-step pattern by name (case- and separator-insensitive).
+pub fn pattern_by_name(raw: str) -> Option<SequencerPattern> {
+    let want = normalize_key(raw)
+    for i in 0..PATTERN_COUNT {
+        let pat = pattern_at(i)
+        if normalize_key(pat.name) == want {
+            return .Some(pat)
+        }
+    }
+    .None
+}

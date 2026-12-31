@@ -1,0 +1,206 @@
+/// Live Blood code generator: translates the current `SynthParams` and `SequencerPattern`
+/// into clean, reproducible Blood source using `pkg/audio` APIs (for the live UI code drawer
+/// and `pulse export-blood`).
+namespace pulse
+
+priv fn vel_digit_char(vel: f32) -> u8 {
+    let d = std.f32.floor(clamp_finite(vel, 0.1, 1.0, 0.8) * 9.0 + 0.5).to_i32()
+    let c = if d < 1i32 { 1i32 } else if d > 9i32 { 9i32 } else { d }
+    let zero: u8 = '0'
+    (zero.to_i32() + c).to_u8()
+}
+
+priv fn degree_char(deg: u8) -> u8 {
+    let zero: u8 = '0'
+    let a_ch: u8 = 'a'
+    if deg >= 1u8 && deg <= 9u8 { return zero + deg }
+    if deg >= 10u8 && deg <= 15u8 { return a_ch + (deg - 10u8) }
+    '1'
+}
+
+/// Formats a 16-step drum lane into `(hit_pattern, velocity_ladder)` strings compatible with `audio.Score.drums`.
+pub fn drum_lane_step_strings(steps: [DrumStep]) -> (str, str) {
+    let hits = std.bytes.Bytes.with_capacity(SEQ_STEPS)
+    let vels = std.bytes.Bytes.with_capacity(SEQ_STEPS)
+    for i in 0..SEQ_STEPS {
+        if i < steps.len() && steps[i].active {
+            let st = steps[i]
+            let ch: u8 = if st.accent { 'X' } else if st.velocity < 0.50 { 'o' } else { 'x' }
+            hits.push_byte(ch)
+            vels.push_byte(vel_digit_char(st.velocity))
+        } else {
+            hits.push_byte('.')
+            vels.push_byte('.')
+        }
+    }
+    (hits.into_str_lossy(), vels.into_str_lossy())
+}
+
+/// Formats a 16-step melodic synth lane into `(degree_pattern, velocity_ladder, base_octave)`
+/// compatible with `audio.Score.pluck` / `audio.Score.bass` / `audio.Score.reese`.
+pub fn synth_lane_step_strings(steps: [SynthStep]) -> (str, str, i32) {
+    let degs = std.bytes.Bytes.with_capacity(SEQ_STEPS)
+    let vels = std.bytes.Bytes.with_capacity(SEQ_STEPS)
+    let base_oct: i32 = 3i32
+    let found_oct = false
+    let hold_rem: u8 = 0u8
+    for i in 0..SEQ_STEPS {
+        if i < steps.len() && steps[i].active {
+            if !found_oct {
+                base_oct = steps[i].octave
+                found_oct = true
+            }
+            degs.push_byte(degree_char(steps[i].degree))
+            vels.push_byte(vel_digit_char(steps[i].velocity))
+            hold_rem = if steps[i].gate_steps > 1u8 { steps[i].gate_steps - 1u8 } else { 0u8 }
+        } else if hold_rem > 0u8 {
+            degs.push_byte('~')
+            vels.push_byte('.')
+            hold_rem -= 1u8
+        } else {
+            degs.push_byte('.')
+            vels.push_byte('.')
+        }
+    }
+    (degs.into_str_lossy(), vels.into_str_lossy(), base_oct)
+}
+
+priv fn fmt_code_f32(v: f32) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = std.f32.floor(mag * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let f_str = if frac < 10 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${f_str}" } else { "${whole}.${f_str}" }
+}
+
+priv fn audio_key_expr(pat: SequencerPattern) -> str {
+    let pc = pat.root_pc % 12u8
+    match pat.scale {
+        .Minor => "audio.Key.minor(${pc}u8)"
+        .Major => "audio.Key.major(${pc}u8)"
+        .Pentatonic => "audio.Key.pentatonic(${pc}u8)"
+        .Phrygian => "audio.Key.phrygian(${pc}u8)"
+        .Locrian => "audio.Key.locrian(${pc}u8)"
+        .HarmonicMinor => "audio.Key.harmonic_minor(${pc}u8)"
+        .Diminished => "audio.Key.diminished(${pc}u8)"
+        .Dorian => "audio.Key { root_pc: ${pc}u8, scale: audio.ScaleKind.Dorian }"
+    }
+}
+
+priv fn osc_shape_expr(p: SynthParams) -> str {
+    match p.audio_osc_shape() {
+        audio.OscShape.Saw => "audio.OscShape.Saw"
+        audio.OscShape.Pulse => "audio.OscShape.Pulse"
+        audio.OscShape.Tri => "audio.OscShape.Tri"
+        audio.OscShape.Sine => "audio.OscShape.Sine"
+    }
+}
+
+priv fn fm_algo_expr(p: SynthParams) -> str {
+    match p.audio_fm_algo() {
+        audio.FmAlgo.TwoTwo => "audio.FmAlgo.TwoTwo"
+        audio.FmAlgo.ThreeToOne => "audio.FmAlgo.ThreeToOne"
+        audio.FmAlgo.Stack4 => "audio.FmAlgo.Stack4"
+        audio.FmAlgo.Additive4 => "audio.FmAlgo.Additive4"
+    }
+}
+
+priv fn append_voice_block(mut out: std.bytes.Bytes, p: SynthParams, pat: SequencerPattern, synth_deg: str, synth_vel: str, base_oct: i32) {
+    let bright = param_to_normalized(.CutoffHz, p.cutoff_hz)
+    match p.engine {
+        .Analog => {
+            let uni = std.f32.floor(clamp_finite(p.unison, 1.0, 8.0, 2.0) + 0.5).to_u8()
+            out.push_str("    let patch = audio.AnalogPatch {\n")
+            out.push_str("        osc1_shape: ${osc_shape_expr(p)}\n")
+            out.push_str("        osc2_detune: ${fmt_code_f32(p.detune)}\n")
+            out.push_str("        sub_level: ${fmt_code_f32(p.sub_level)}\n")
+            out.push_str("        unison: ${uni}u8\n")
+            out.push_str("        lpf_cutoff_hz: ${fmt_code_f32(p.cutoff_hz)}\n")
+            out.push_str("        lpf_res: ${fmt_code_f32(p.resonance)}\n")
+            out.push_str("        lpf_drive: ${fmt_code_f32(p.drive)}\n")
+            out.push_str("        lpf_env_oct: ${fmt_code_f32(p.filter_env)}\n")
+            out.push_str("        amp_attack_ms: ${fmt_code_f32(p.attack_ms)}\n")
+            out.push_str("        amp_decay_ms: ${fmt_code_f32(p.decay_ms)}\n")
+            out.push_str("        amp_sustain: ${fmt_code_f32(p.sustain)}\n")
+            out.push_str("        amp_release_ms: ${fmt_code_f32(p.release_ms)}\n")
+            out.push_str("        drift: ${fmt_code_f32(p.drift)}\n")
+            out.push_str("    }\n")
+            out.push_str("    let synth = audio.AnalogPolySynth.new(patch, 0x5075_6C73u64)\n")
+            out.push_str("    let lead_rack = audio.Rack.glass_fm_pluck().bright(${fmt_code_f32(bright)}).warm(${fmt_code_f32(p.warmth)}).room(${fmt_code_f32(p.reverb_mix)})\n")
+            out.push_str("    sc.pluck(lead_rack, 1u32, 4u32, \"$synth_deg\", \"$synth_vel\", ${base_oct}i32)\n")
+        }
+        .Fm => {
+            out.push_str("    let fm_rack = audio.Rack.glass_fm_pluck().with_algo(${fm_algo_expr(p)}).bright(${fmt_code_f32(bright)}).warm(${fmt_code_f32(p.warmth)}).room(${fmt_code_f32(p.reverb_mix)})\n")
+            out.push_str("    sc.pluck(fm_rack, 1u32, 4u32, \"$synth_deg\", \"$synth_vel\", ${base_oct}i32)\n")
+        }
+        .Reese => {
+            out.push_str("    let sub_rack = audio.Rack.warm_analog_sub().warm(${fmt_code_f32(p.warmth)}).room(${fmt_code_f32(p.reverb_mix)})\n")
+            out.push_str("    let tone = audio.ReeseTone { cutoff_hz: ${fmt_code_f32(p.cutoff_hz)}, resonance: ${fmt_code_f32(p.resonance)}, detune_cents: ${fmt_code_f32(p.detune)}, warm: ${fmt_code_f32(p.warmth)} }\n")
+            out.push_str("    sc.reese(sub_rack, 1u32, 4u32, \"$synth_deg\", \"$synth_vel\", ${base_oct}i32, ${fmt_code_f32(p.glide_ms)}, tone)\n")
+        }
+        .Pluck => {
+            let damp = clamp_finite(1.0 - param_to_normalized(.DecayMs, p.decay_ms) * 0.85, 0.08, 0.90, 0.25)
+            out.push_str("    sc.string_plucks(1u32, 4u32, \"$synth_deg\", \"$synth_vel\", ${base_oct}i32, ${fmt_code_f32(damp)}, 0.24, ${fmt_code_f32(bright)})\n")
+        }
+        .Chiptune => {
+            out.push_str("    sc.chip(audio.ChipWave.Pulse, audio.ChipDuty.Duty25, 1u32, 4u32, \"$synth_deg\", \"$synth_vel\", ${base_oct}i32)\n")
+        }
+        .Choir => {
+            out.push_str("    let choir_chord = audio.Chord.open_studio(key, 1i32, ${base_oct}i32)\n")
+            out.push_str("    sc.vocal_chord_ns(0, groove.grid.bars_ns(2u32), choir_chord, audio.Vowel.A, audio.Vowel.O, 0.78, 18.0)\n")
+            let _ = pat
+        }
+    }
+}
+
+/// Generates clean, self-contained Blood source using `pkg/audio` APIs matching the live
+/// synthesizer patch, FX rack, and 16-step groovebox pattern.
+pub fn generate_blood_code(params: SynthParams, pattern: SequencerPattern) -> str {
+    let p = params.sanitized()
+    let pat = pattern.sanitized()
+    let (kick_h, kick_v) = drum_lane_step_strings(pat.kick.view_of())
+    let (rim_h, rim_v) = drum_lane_step_strings(pat.rim.view_of())
+    let (clap_h, clap_v) = drum_lane_step_strings(pat.clap.view_of())
+    let (hat_h, hat_v) = drum_lane_step_strings(pat.hat.view_of())
+    let (synth_deg, synth_vel, base_oct) = synth_lane_step_strings(pat.synth.view_of())
+    let key_name = "${pitch_class_name(pat.root_pc)} ${pat.scale.name()}"
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("/// Generated by Pulse — ${p.preset_name} (${p.engine.label()})\n")
+    out.push_str("/// Pattern: ${pat.name} | ${fmt_code_f32(pat.bpm)} BPM | Swing ${fmt_code_f32(pat.swing_pct)}% | Key $key_name\n")
+    out.push_str("namespace pulse_export\n\n")
+    out.push_str("pub fn render_loop() -> audio.Buffer {\n")
+    out.push_str("    let groove = audio.Groove.mpc(${fmt_code_f32(pat.bpm)}, ${fmt_code_f32(pat.swing_pct)})\n")
+    out.push_str("    let key = ${audio_key_expr(pat)}\n")
+    out.push_str("    let dur_ns = groove.grid.bars_ns(4u32)\n")
+    out.push_str("    let sc = audio.Score.new(groove, key, dur_ns)\n")
+    out.push_str("    sc.sidechain_pump_db(-4.5)\n")
+    out.push_str("    sc.master_target(-14.0, -1.0)\n")
+    out.push_str("    sc.space(${fmt_code_f32(p.reverb_decay)}, 16.0, 0.48, 1.18)\n\n")
+    out.push_str("    let kit = audio.Rack.braun_kit().warm(${fmt_code_f32(p.warmth)}).room(${fmt_code_f32(p.reverb_mix)})\n")
+    out.push_str("    sc.drums(kit, audio.PadRole.Kick, 1u32, 4u32, \"$kick_h\", \"$kick_v\")\n")
+    out.push_str("    sc.drums(kit, audio.PadRole.Rim, 1u32, 4u32, \"$rim_h\", \"$rim_v\")\n")
+    out.push_str("    sc.drums(kit, audio.PadRole.Clap, 1u32, 4u32, \"$clap_h\", \"$clap_v\")\n")
+    out.push_str("    sc.drums(kit, audio.PadRole.ClosedHat, 1u32, 4u32, \"$hat_h\", \"$hat_v\")\n\n")
+    append_voice_block(mut out, p, pat, synth_deg, synth_vel, base_oct)
+    out.push_str("\n")
+    out.push_str("    let mix = sc.bounce_loop(audio.KitBank.empty(), audio.LoopSpec.bars(groove.grid, 4u32, 1u32))\n")
+    if p.chorus_mix > 0.02 {
+        out.push_str("    let chorus = audio.EnsembleChorus.new(audio.EnsembleMode.Solina, ${fmt_code_f32(p.chorus_mix)})\n")
+        out.push_str("    chorus.process_buffer(mut mix)\n")
+    }
+    if p.drift > 0.02 {
+        out.push_str("    let drift = audio.TapeDrift.new(${fmt_code_f32(p.drift * 0.35)}, ${fmt_code_f32(p.drift * 0.25)}, 0x5075_6C73u64)\n")
+        out.push_str("    drift.process_buffer(mut mix)\n")
+    }
+    out.push_str("    audio.master_loop(mix, -14.0, -1.0, 500.0)\n")
+    out.push_str("}\n\n")
+    out.push_str("pub fn export_wav(path: str) needs { std.sys.Fs } fails { audio.Error, std.sys.IoError } {\n")
+    out.push_str("    let mix = render_loop()\n")
+    out.push_str("    let wav = audio.encode_wav_i24(mix)?\n")
+    out.push_str("    std.sys.Fs.write(path, wav.view_of())?\n")
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
