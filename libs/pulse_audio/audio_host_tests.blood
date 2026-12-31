@@ -1,0 +1,43 @@
+namespace pulse_audio
+
+test "invalid sample rate rejects cleanly without crashing" {
+    provide { AudioHost } {
+        let rejected_low = match AudioOut.open(100, DEFAULT_RING_FRAMES) {
+            .Some(out) => {
+                AudioOut.close(move out)
+                false
+            }
+            .None => true,
+        }
+        assert(rejected_low)
+
+        let rejected_high = match AudioOut.open(999_999, DEFAULT_RING_FRAMES) {
+            .Some(out) => {
+                AudioOut.close(move out)
+                false
+            }
+            .None => true,
+        }
+        assert(rejected_high)
+    }
+}
+
+test "live AudioOut open write query and close lifecycle" {
+    provide { AudioHost } {
+        set_realtime_qos()
+        let lifecycle_ok = match AudioOut.open(DEFAULT_SAMPLE_RATE, DEFAULT_RING_FRAMES) {
+            .Some(out) => {
+                let ok_sr = out.sample_rate() == DEFAULT_SAMPLE_RATE
+                let ok_cap = out.ring_capacity() == DEFAULT_RING_FRAMES
+                let silence: [f32; 128] = [0.0; 128]
+                let written = out.write_interleaved(silence, 64)
+                let _ = out.buffered_frames()
+                let _ = out.underruns()
+                AudioOut.close(move out)
+                ok_sr && ok_cap && written > 0 && written <= 64
+            }
+            .None => true,
+        }
+        assert(lifecycle_ok)
+    }
+}

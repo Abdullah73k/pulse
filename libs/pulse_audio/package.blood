@@ -1,0 +1,15 @@
+/// `pulse_audio`: lock-free C23 SPSC stereo ring buffer and real-time macOS CoreAudio AudioUnit FFI host.
+Package {
+    name: "pulse_audio"
+    caps: []
+    test_caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["pulse_audio_*"]
+        macos: Link {
+            c_sources: ["mac/coreaudio_mac.c"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AudioToolbox", "CoreAudio"]
+        }
+    } }
+}

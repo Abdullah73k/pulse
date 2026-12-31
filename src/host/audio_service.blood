@@ -1,0 +1,458 @@
+/// Swappable real-time stereo audio output service (`AudioService.{Live, Silent, Test}`).
+/// Callers depend on `AudioService` so headless/demo runs and unit tests run without CoreAudio FFI.
+namespace pulse
+
+/// Opaque handle to an open stereo audio output stream (`AudioService.open` returns `Option<AudioStreamId>`).
+@derive(Copy, Eq)
+pub struct AudioStreamId {
+    priv raw: u64
+}
+
+/// Real-time stereo f32 audio output interface shared across live, silent, and test runtimes.
+pub shareable service AudioService {
+    fn open(sample_rate: u32, ring_frames: u32) -> Option<AudioStreamId>
+    fn close(stream: AudioStreamId)
+    fn write_interleaved(stream: AudioStreamId, samples: [f32], frames: u32) -> u32
+    fn buffered_frames(stream: AudioStreamId) -> u32
+    fn underruns(stream: AudioStreamId) -> u64
+    fn sample_rate(stream: AudioStreamId) -> u32
+    fn set_realtime_qos()
+}
+
+/// Native macOS CoreAudio output backed by `pulse_audio.AudioHost`.
+/// Wire only inside `AppLive` in `src/main.blood` (never provide `.Live` inline in `src/`).
+pub layer AudioService.Live: AudioService needs { pulse_audio.AudioHost } {
+    fn open(sample_rate: u32, ring_frames: u32) -> Option<AudioStreamId> {
+        let raw = pulse_audio.AudioHost.open(sample_rate, ring_frames)
+        if raw == 0 { .None } else { .Some(AudioStreamId { raw }) }
+    }
+
+    fn close(stream: AudioStreamId) {
+        if stream.raw != 0 {
+            pulse_audio.AudioHost.close(stream.raw)
+        }
+    }
+
+    fn write_interleaved(stream: AudioStreamId, samples: [f32], frames: u32) -> u32 {
+        if stream.raw == 0 || frames == 0 { return 0 }
+        pulse_audio.AudioHost.write(stream.raw, samples, frames)
+    }
+
+    fn buffered_frames(stream: AudioStreamId) -> u32 {
+        if stream.raw == 0 { return 0 }
+        pulse_audio.AudioHost.buffered(stream.raw)
+    }
+
+    fn underruns(stream: AudioStreamId) -> u64 {
+        if stream.raw == 0 { return 0 }
+        pulse_audio.AudioHost.underruns(stream.raw)
+    }
+
+    fn sample_rate(stream: AudioStreamId) -> u32 {
+        if stream.raw == 0 { return 0 }
+        pulse_audio.AudioHost.sample_rate(stream.raw)
+    }
+
+    fn set_realtime_qos() {
+        pulse_audio.AudioHost.set_realtime_qos()
+    }
+}
+
+@derive(Copy)
+priv struct SilentStreamSlot {
+    priv id: u64
+    priv sr: u32
+    priv open: bool
+}
+
+priv struct SilentAudioState {
+    priv next_id: u64 = 1
+    priv slots: Vec<SilentStreamSlot> = []
+}
+
+priv fn valid_sample_rate(sample_rate: u32) -> Option<u32> {
+    let sr = if sample_rate == 0 { pulse_audio.DEFAULT_SAMPLE_RATE } else { sample_rate }
+    if sr < 8000 || sr > 384_000 { .None } else { .Some(sr) }
+}
+
+priv fn normalize_ring_cap(ring_frames: u32) -> u32 {
+    if ring_frames == 0 { return pulse_audio.DEFAULT_RING_FRAMES }
+    if ring_frames <= 256 { return 256 }
+    if ring_frames >= 65_536 { return 65_536 }
+    let cap: u32 = 256
+    while cap < ring_frames && cap < 65_536 {
+        cap = cap * 2
+    }
+    cap
+}
+
+priv fn silent_open(
+    state: std.sync.Shared<std.sync.Mutex<SilentAudioState>>,
+    sample_rate: u32,
+) -> Option<AudioStreamId> {
+    let sr = valid_sample_rate(sample_rate) ?? return .None
+    state.with_mutex() { mut st =>
+        let id = st.next_id
+        st.next_id += 1
+        st.slots.push(SilentStreamSlot { id, sr, open: true })
+        .Some(AudioStreamId { raw: id })
+    }
+}
+
+priv fn silent_close(
+    state: std.sync.Shared<std.sync.Mutex<SilentAudioState>>,
+    stream: AudioStreamId,
+) {
+    if stream.raw == 0 { return }
+    state.with_mutex() { mut st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw {
+                st.slots[i].open = false
+            }
+        }
+    }
+}
+
+priv fn silent_write(
+    state: std.sync.Shared<std.sync.Mutex<SilentAudioState>>,
+    stream: AudioStreamId,
+    samples: [f32],
+    frames: u32,
+) -> u32 {
+    if stream.raw == 0 || frames == 0 { return 0 }
+    let max_frames = (samples.len() / 2).to_u32()
+    let clamped = if frames < max_frames { frames } else { max_frames }
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                return clamped
+            }
+        }
+        0
+    }
+}
+
+priv fn silent_sample_rate(
+    state: std.sync.Shared<std.sync.Mutex<SilentAudioState>>,
+    stream: AudioStreamId,
+) -> u32 {
+    if stream.raw == 0 { return 0 }
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                return st.slots[i].sr
+            }
+        }
+        0
+    }
+}
+
+/// Zero-FFI silent audio sink for `--demo`, `--headless-daemon`, and offline modes.
+pub layer AudioService.Silent: AudioService {
+    let state: std.sync.Shared<std.sync.Mutex<SilentAudioState>> =
+        std.sync.Shared.new_mutex<SilentAudioState>(SilentAudioState {})
+
+    fn open(sample_rate: u32, ring_frames: u32) -> Option<AudioStreamId> {
+        let _ = ring_frames
+        silent_open(state, sample_rate)
+    }
+
+    fn close(stream: AudioStreamId) {
+        silent_close(state, stream)
+    }
+
+    fn write_interleaved(stream: AudioStreamId, samples: [f32], frames: u32) -> u32 {
+        silent_write(state, stream, samples, frames)
+    }
+
+    fn buffered_frames(stream: AudioStreamId) -> u32 {
+        let _ = stream
+        0
+    }
+
+    fn underruns(stream: AudioStreamId) -> u64 {
+        let _ = stream
+        0
+    }
+
+    fn sample_rate(stream: AudioStreamId) -> u32 {
+        silent_sample_rate(state, stream)
+    }
+
+    fn set_realtime_qos() {}
+}
+
+/// Test-only inspection and fault-injection controls paired with `AudioService.Test`.
+pub shareable service AudioTestControl {
+    fn open_count() -> u64
+    fn close_count() -> u64
+    fn active_streams() -> u64
+    fn qos_calls() -> u64
+    fn captured_samples(stream: AudioStreamId) -> Vec<f32>
+    fn captured_frames(stream: AudioStreamId) -> u64
+    fn set_open_allowed(allowed: bool)
+    fn add_underruns(stream: AudioStreamId, count: u64)
+    fn drain_frames(stream: AudioStreamId, frames: u32) -> u32
+}
+
+priv struct AudioTestSlot {
+    priv id: u64
+    priv sr: u32
+    priv cap: u32
+    priv buffered: u32 = 0
+    priv underruns: u64 = 0
+    priv open: bool = true
+    priv captured: Vec<f32> = []
+}
+
+priv struct AudioTestState {
+    priv next_id: u64 = 1
+    priv open_allowed: bool = true
+    priv opens: u64 = 0
+    priv closes: u64 = 0
+    priv qos_calls: u64 = 0
+    priv slots: Vec<AudioTestSlot> = []
+}
+
+priv fn test_open(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    sample_rate: u32,
+    ring_frames: u32,
+) -> Option<AudioStreamId> {
+    let sr = valid_sample_rate(sample_rate) ?? return .None
+    let cap = normalize_ring_cap(ring_frames)
+    state.with_mutex() { mut st =>
+        if !st.open_allowed {
+            return .None
+        }
+        let id = st.next_id
+        st.next_id += 1
+        st.opens += 1
+        st.slots.push(AudioTestSlot { id, sr, cap })
+        .Some(AudioStreamId { raw: id })
+    }
+}
+
+priv fn test_close(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+) {
+    if stream.raw == 0 { return }
+    state.with_mutex() { mut st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                st.slots[i].open = false
+                st.slots[i].buffered = 0
+                st.closes += 1
+            }
+        }
+    }
+}
+
+priv fn test_write(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+    samples: [f32],
+    frames: u32,
+) -> u32 {
+    if stream.raw == 0 || frames == 0 { return 0 }
+    let max_frames = (samples.len() / 2).to_u32()
+    let requested = if frames < max_frames { frames } else { max_frames }
+    if requested == 0 { return 0 }
+    state.with_mutex() { mut st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                let free = if st.slots[i].buffered >= st.slots[i].cap {
+                    0u32
+                } else {
+                    st.slots[i].cap - st.slots[i].buffered
+                }
+                let accepted = if requested < free { requested } else { free }
+                let sample_count = (accepted.to_u64()) * 2
+                for j in 0..sample_count {
+                    st.slots[i].captured.push(samples[j])
+                }
+                st.slots[i].buffered += accepted
+                return accepted
+            }
+        }
+        0
+    }
+}
+
+priv fn test_buffered(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+) -> u32 {
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                return st.slots[i].buffered
+            }
+        }
+        0
+    }
+}
+
+priv fn test_underruns(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+) -> u64 {
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw {
+                return st.slots[i].underruns
+            }
+        }
+        0
+    }
+}
+
+priv fn test_sample_rate(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+) -> u32 {
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                return st.slots[i].sr
+            }
+        }
+        0
+    }
+}
+
+priv fn test_captured_samples(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+) -> Vec<f32> {
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw {
+                return st.slots[i].captured.clone()
+            }
+        }
+        []
+    }
+}
+
+priv fn test_captured_frames(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+) -> u64 {
+    state.with_mutex() { st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw {
+                return st.slots[i].captured.len() / 2
+            }
+        }
+        0
+    }
+}
+
+priv fn test_drain_frames(
+    state: std.sync.Shared<std.sync.Mutex<AudioTestState>>,
+    stream: AudioStreamId,
+    frames: u32,
+) -> u32 {
+    state.with_mutex() { mut st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].id == stream.raw && st.slots[i].open {
+                let avail = st.slots[i].buffered
+                let drained = if frames < avail { frames } else { avail }
+                st.slots[i].buffered = avail - drained
+                if drained < frames {
+                    st.slots[i].underruns += 1
+                }
+                return drained
+            }
+        }
+        0
+    }
+}
+
+/// Deterministic in-memory `AudioService` layer capturing written stereo frames for unit tests.
+pub layer AudioService.Test: AudioService, AudioTestControl {
+    let state: std.sync.Shared<std.sync.Mutex<AudioTestState>> =
+        std.sync.Shared.new_mutex<AudioTestState>(AudioTestState {})
+
+    fn open(sample_rate: u32, ring_frames: u32) -> Option<AudioStreamId> {
+        test_open(state, sample_rate, ring_frames)
+    }
+
+    fn close(stream: AudioStreamId) {
+        test_close(state, stream)
+    }
+
+    fn write_interleaved(stream: AudioStreamId, samples: [f32], frames: u32) -> u32 {
+        test_write(state, stream, samples, frames)
+    }
+
+    fn buffered_frames(stream: AudioStreamId) -> u32 {
+        test_buffered(state, stream)
+    }
+
+    fn underruns(stream: AudioStreamId) -> u64 {
+        test_underruns(state, stream)
+    }
+
+    fn sample_rate(stream: AudioStreamId) -> u32 {
+        test_sample_rate(state, stream)
+    }
+
+    fn set_realtime_qos() {
+        state.with_mutex() { mut st =>
+            st.qos_calls += 1
+        }
+    }
+
+    fn open_count() -> u64 {
+        state.with_mutex() { st => st.opens }
+    }
+
+    fn close_count() -> u64 {
+        state.with_mutex() { st => st.closes }
+    }
+
+    fn active_streams() -> u64 {
+        state.with_mutex() { st =>
+            let count: u64 = 0
+            for i in 0..st.slots.len() {
+                if st.slots[i].open { count += 1 }
+            }
+            count
+        }
+    }
+
+    fn qos_calls() -> u64 {
+        state.with_mutex() { st => st.qos_calls }
+    }
+
+    fn captured_samples(stream: AudioStreamId) -> Vec<f32> {
+        test_captured_samples(state, stream)
+    }
+
+    fn captured_frames(stream: AudioStreamId) -> u64 {
+        test_captured_frames(state, stream)
+    }
+
+    fn set_open_allowed(allowed: bool) {
+        state.with_mutex() { mut st =>
+            st.open_allowed = allowed
+        }
+    }
+
+    fn add_underruns(stream: AudioStreamId, count: u64) {
+        state.with_mutex() { mut st =>
+            for i in 0..st.slots.len() {
+                if st.slots[i].id == stream.raw {
+                    st.slots[i].underruns += count
+                }
+            }
+        }
+    }
+
+    fn drain_frames(stream: AudioStreamId, frames: u32) -> u32 {
+        test_drain_frames(state, stream, frames)
+    }
+}

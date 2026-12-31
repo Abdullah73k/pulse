@@ -1,0 +1,119 @@
+namespace pulse
+
+test "AudioService.Silent accepts stereo writes and rejects invalid rates" {
+    provide { AudioService.Silent } {
+        assert(AudioService.open(100, 4096) is .None)
+        assert(AudioService.open(999_999, 4096) is .None)
+
+        let id = AudioService.open(48000, 4096) ?? {
+            assert(false)
+            return
+        }
+        assert(AudioService.sample_rate(id) == 48000)
+        assert(AudioService.buffered_frames(id) == 0)
+        assert(AudioService.underruns(id) == 0)
+        AudioService.set_realtime_qos()
+
+        let samples: [f32; 8] = [0.5, -0.5, 0.25, -0.25, 0.1, -0.1, 0.0, 0.0]
+        assert(AudioService.write_interleaved(id, samples, 4) == 4)
+        assert(AudioService.write_interleaved(id, samples, 10) == 4)
+
+        AudioService.close(id)
+        assert(AudioService.sample_rate(id) == 0)
+        assert(AudioService.write_interleaved(id, samples, 4) == 0)
+    }
+}
+
+test "AudioService.Test captures stereo frames, backpressure, drain, and underruns" {
+    provide { AudioService.Test } {
+        AudioService.set_realtime_qos()
+        assert(AudioTestControl.qos_calls() == 1)
+
+        let id = AudioService.open(0, 256) ?? {
+            assert(false)
+            return
+        }
+        assert(AudioService.sample_rate(id) == 48000)
+        assert(AudioTestControl.open_count() == 1)
+        assert(AudioTestControl.active_streams() == 1)
+
+        let block: [f32; 8] = [0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0]
+        assert(AudioService.write_interleaved(id, block, 4) == 4)
+        assert(AudioService.buffered_frames(id) == 4)
+        assert(AudioTestControl.captured_frames(id) == 4)
+
+        let captured = AudioTestControl.captured_samples(id)
+        assert(captured.len() == 8)
+        assert(captured[0] == 0.25 && captured[1] == -0.25)
+        assert(captured[6] == 1.0 && captured[7] == -1.0)
+
+        // Drain more than buffered triggers an underrun event.
+        assert(AudioTestControl.drain_frames(id, 8) == 4)
+        assert(AudioService.buffered_frames(id) == 0)
+        assert(AudioService.underruns(id) == 1)
+
+        // Explicit underrun injection works for telemetry tests.
+        AudioTestControl.add_underruns(id, 3)
+        assert(AudioService.underruns(id) == 4)
+
+        // Ring capacity clamps writes cleanly when full.
+        let big: Vec<f32> = []
+        for _ in 0..600 {
+            big.push(0.1)
+        }
+        assert(AudioService.write_interleaved(id, big.view_of(), 300) == 256)
+        assert(AudioService.buffered_frames(id) == 256)
+        assert(AudioService.write_interleaved(id, block, 4) == 0)
+
+        AudioService.close(id)
+        assert(AudioTestControl.close_count() == 1)
+        assert(AudioTestControl.active_streams() == 0)
+        assert(AudioService.write_interleaved(id, block, 4) == 0)
+    }
+}
+
+test "AudioService.Test simulates missing output hardware cleanly" {
+    provide { AudioService.Test } {
+        AudioTestControl.set_open_allowed(false)
+        assert(AudioService.open(48000, 4096) is .None)
+        assert(AudioTestControl.open_count() == 0)
+        AudioTestControl.set_open_allowed(true)
+        let id = AudioService.open(44100, 1024) ?? {
+            assert(false)
+            return
+        }
+        assert(AudioService.sample_rate(id) == 44100)
+        AudioService.close(id)
+    }
+}
+
+test "AudioService.Live bridges CoreAudio safely" {
+    provide { pulse_audio.AudioHost } {
+        provide { AudioService.Live } {
+            AudioService.set_realtime_qos()
+            assert(AudioService.open(100, pulse_audio.DEFAULT_RING_FRAMES) is .None)
+
+            let invalid = AudioStreamId { raw: 0 }
+            AudioService.close(invalid)
+            assert(AudioService.buffered_frames(invalid) == 0)
+            assert(AudioService.underruns(invalid) == 0)
+            assert(AudioService.sample_rate(invalid) == 0)
+
+            let silence: [f32; 128] = [0.0; 128]
+            assert(AudioService.write_interleaved(invalid, silence, 64) == 0)
+
+            let lifecycle_ok = match AudioService.open(pulse_audio.DEFAULT_SAMPLE_RATE, pulse_audio.DEFAULT_RING_FRAMES) {
+                .Some(id) => {
+                    let ok_sr = AudioService.sample_rate(id) == pulse_audio.DEFAULT_SAMPLE_RATE
+                    let written = AudioService.write_interleaved(id, silence, 64)
+                    let _ = AudioService.buffered_frames(id)
+                    let _ = AudioService.underruns(id)
+                    AudioService.close(id)
+                    ok_sr && written > 0 && written <= 64
+                }
+                .None => true,
+            }
+            assert(lifecycle_ok)
+        }
+    }
+}

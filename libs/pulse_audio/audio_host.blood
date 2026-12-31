@@ -1,0 +1,81 @@
+/// Safe Blood FFI wrapper over the native macOS CoreAudio lock-free ring bridge (`mac/coreaudio_mac.c`).
+namespace pulse_audio
+
+pub const DEFAULT_SAMPLE_RATE: u32 = 48000
+pub const DEFAULT_RING_FRAMES: u32 = 4096
+
+/// Low-level C23 CoreAudio FFI service. Wire only in `src/host/audio_service.blood` and root `main`.
+pub shareable extern service AudioHost {
+    fn open(sample_rate: u32, ring_frames: u32) -> u64 = "pulse_audio_open"
+    fn close(handle: u64) = "pulse_audio_close"
+    fn write(handle: u64, samples: [f32], frames: u32) -> u32 = "pulse_audio_write"
+    fn buffered(handle: u64) -> u32 = "pulse_audio_buffered"
+    fn underruns(handle: u64) -> u64 = "pulse_audio_underruns"
+    fn sample_rate(handle: u64) -> u32 = "pulse_audio_sample_rate"
+    fn ring_capacity(handle: u64) -> u32 = "pulse_audio_ring_capacity"
+    fn set_realtime_qos() = "pulse_audio_set_realtime_qos"
+}
+
+/// Owned handle to a live CoreAudio stereo f32 output stream.
+/// Linear so every opened stream must be closed explicitly via `AudioOut.close`.
+pub linear struct AudioOut {
+    priv handle: u64
+    priv sr: u32
+    priv cap: u32
+}
+
+/// Open a real-time stereo f32 output stream backed by macOS CoreAudio DefaultOutput.
+/// Returns `.None` cleanly when no audio device is available or initialization fails.
+pub fn AudioOut.open(sample_rate: u32, ring_frames: u32) -> Option<AudioOut> needs { AudioHost } {
+    let raw = AudioHost.open(sample_rate, ring_frames)
+    if raw == 0 {
+        return .None
+    }
+    let sr = AudioHost.sample_rate(raw)
+    let cap = AudioHost.ring_capacity(raw)
+    .Some(AudioOut { handle: raw, sr, cap })
+}
+
+/// Write interleaved `[L0, R0, ...]` stereo frames into the lock-free ring buffer.
+/// Returns the number of stereo frames accepted (never blocks).
+pub fn AudioOut.write_interleaved(out: AudioOut, samples: [f32], frames: u32) -> u32 needs { AudioHost } {
+    if out.handle == 0 || frames == 0 {
+        return 0
+    }
+    AudioHost.write(out.handle, samples, frames)
+}
+
+/// Return the number of stereo frames currently queued for CoreAudio playback.
+pub fn AudioOut.buffered_frames(out: AudioOut) -> u32 needs { AudioHost } {
+    if out.handle == 0 { return 0 }
+    AudioHost.buffered(out.handle)
+}
+
+/// Return cumulative render-callback underrun events since stream open.
+pub fn AudioOut.underruns(out: AudioOut) -> u64 needs { AudioHost } {
+    if out.handle == 0 { return 0 }
+    AudioHost.underruns(out.handle)
+}
+
+/// Return the configured output sample rate in Hz.
+pub fn AudioOut.sample_rate(out: AudioOut) -> u32 {
+    out.sr
+}
+
+/// Return the power-of-two stereo ring capacity in frames.
+pub fn AudioOut.ring_capacity(out: AudioOut) -> u32 {
+    out.cap
+}
+
+/// Stop the CoreAudio AudioUnit synchronously and release all native resources.
+pub fn AudioOut.close(move out: AudioOut) needs { AudioHost } {
+    let AudioOut { handle, sr: _, cap: _ } = move out
+    if handle != 0 {
+        AudioHost.close(handle)
+    }
+}
+
+/// Elevate the calling audio render thread's QoS class on macOS.
+pub fn set_realtime_qos() needs { AudioHost } {
+    AudioHost.set_realtime_qos()
+}
