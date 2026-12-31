@@ -1,0 +1,42 @@
+/// Entry point for the single-binary Pulse application, CLI, and MCP server.
+namespace pulse
+
+priv const APP_NAME: str = "pulse"
+priv const APP_VERSION: str = "0.1.0"
+
+priv fn version_line() -> str {
+    "$APP_NAME $APP_VERSION"
+}
+
+priv fn usage_text() -> str {
+    "pulse $APP_VERSION — Liquid Glass desktop synthesizer\n\nUsage:\n  pulse [--demo] [--headless-daemon] [--socket PATH]\n  pulse ctl <command> [args...]\n  pulse mcp\n  pulse render [options]\n  pulse qa [options]\n  pulse --version | --help\n"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn dispatch_flag(arg: str) -> Option<str> {
+    if arg == "--version" || arg == "-V" {
+        return .Some("${version_line()}\n")
+    }
+    if arg == "--help" || arg == "-h" {
+        return .Some(usage_text())
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let first = std.sys.Env.arg(0)
+    if first is .Some(arg) {
+        if dispatch_flag(arg) is .Some(output) {
+            write_stdout(output)
+            return 0
+        }
+        std.sys.Stdio.eprintln("pulse: unknown argument '$arg' (try --help)")
+        return 2
+    }
+    write_stdout("${version_line()}\n")
+    0
+}

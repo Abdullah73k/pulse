@@ -1,0 +1,30 @@
+/// `pulse`: Apple Liquid Glass desktop synthesizer, live control plane, CLI, and MCP server.
+Package {
+    name: "pulse"
+    version: "0.1.0"
+    entry: "pulse.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    batches: [
+        Batch {
+            name: "pulse"
+            include: ["src/*.blood", "src/**/*.blood"]
+            exclude: ["src/*_tests.blood", "src/**/*_tests.blood"]
+        }
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["src/*_tests.blood", "src/**/*_tests.blood"]
+        }
+    ]
+}

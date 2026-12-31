@@ -1,0 +1,56 @@
+namespace pulse
+
+test "version line matches package version" {
+    assert(version_line() == "pulse 0.1.0")
+}
+
+test "version flags dispatch cleanly" {
+    assert(dispatch_flag("--version") == .Some("pulse 0.1.0\n"))
+    assert(dispatch_flag("-V") == .Some("pulse 0.1.0\n"))
+}
+
+test "help flags return usage" {
+    match dispatch_flag("--help") {
+        .Some(text) => assert(text.contains("Usage:")),
+        .None => assert(false),
+    }
+    match dispatch_flag("-h") {
+        .Some(text) => assert(text.contains("pulse mcp")),
+        .None => assert(false),
+    }
+}
+
+test "unknown flags return none" {
+    assert(dispatch_flag("--bogus") == .None)
+}
+
+test "main dispatches arg 0 for help, version, default, and unknown flags" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let code_default = main()
+        assert(code_default == 0)
+        assert(((try std.sys.Stdio.Capture.stdout_text()).ok() ?? "") == "pulse 0.1.0\n")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.push_arg("--version")
+        let code_ver = main()
+        assert(code_ver == 0)
+        assert(((try std.sys.Stdio.Capture.stdout_text()).ok() ?? "") == "pulse 0.1.0\n")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--help")
+        let code_help = main()
+        assert(code_help == 0)
+        let help_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(help_out.contains("Usage:"))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--bogus")
+        let code_bad = main()
+        assert(code_bad == 2)
+        let err_out = (try std.sys.Stdio.Capture.stderr_text()).ok() ?? ""
+        assert(err_out.contains("unknown argument '--bogus'"))
+    }
+}

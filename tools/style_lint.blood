@@ -1,0 +1,464 @@
+/// Pure-Blood house style and zero-Python/zero-Perl linter for Pulse.
+/// Run via `blood run tools/style_lint.blood` or `./scripts/style-lint.sh`.
+namespace pulse_style_lint
+
+priv const MAX_LINES_ANY: u64 = 800
+priv const MAX_LINES_NON_TEST: u64 = 750
+priv const MAX_AGENTS_MD_BYTES: u64 = 8192
+
+priv const FORBIDDEN_SCRIPTS: [str; 3] = ["python3", "python", "perl"]
+priv const BANNED_SUFFIXES: [str; 6] = ["Opts", "Cfg", "Err", "Info", "Ctx", "Ctrl"]
+priv const BANNED_SRC_DIRS: [str; 3] = ["util", "helpers", "common"]
+priv const TYPE_DECL_KWS: [str; 5] = ["struct ", "enum ", "type ", "service ", "trait "]
+priv const FILE_LINE_EXTS: [str; 4] = [".blood:", ".c:", ".m:", ".h:"]
+
+@derive(Copy)
+priv struct LintCounts {
+    priv files: u64,
+    priv violations: u64,
+}
+
+priv fn println_out(text: str) needs { std.sys.Stdio } {
+    let line = "$text\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn report(mut st: LintCounts, file: str, line: u64, msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("style-lint: $file:$line: $msg")
+    st.violations += 1
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_skipped_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".toolchain"
+        || name == ".build"
+        || name == ".blood"
+        || name == "target"
+        || name == "node_modules"
+}
+
+priv fn join_rel(dir: str, name: str) -> str {
+    if dir == "." || dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+priv fn list_files_recursive(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [dir.clone()]
+    while !stack.is_empty() {
+        let cur = match (try stack.pop()).ok() {
+            .Some(d) => d,
+            .None => break,
+        }
+        let entries = match (try std.sys.Fs.list(cur)).ok() {
+            .Some(xs) => xs,
+            .None => continue,
+        }
+        for e in entries {
+            let rel = join_rel(cur, e.name)
+            if e.kind is std.sys.FileKind.Dir {
+                if !is_skipped_dir(e.name) {
+                    stack.push(rel)
+                }
+            } else if e.kind is std.sys.FileKind.File {
+                out.push(rel)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read(path)).ok() ?? return .None
+    (try std.text.from_utf8(raw)).ok()
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1) == '\r' { n - 1 } else { n }
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r') {
+        a += 1
+    }
+    let b = n
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t' || s.byte(b - 1) == '\r') {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    let n = line.len()
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else {
+            if b == '"' {
+                in_str = true
+            } else if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+                return trim_ascii(line[0..i])
+            }
+        }
+        i += 1
+    }
+    trim_ascii(line)
+}
+
+priv fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    (try s.find_from(needle, from)).ok()
+}
+
+priv fn contains_word(s: str, word: str) -> bool {
+    let pos: u64 = 0
+    let n = s.len()
+    while find_sub(s, word, pos) is .Some(idx) {
+        let ok_left = idx == 0 || !is_word_byte(s.byte(idx - 1))
+        let after = idx + word.len()
+        let ok_right = after == n || !is_word_byte(s.byte(after))
+        if ok_left && ok_right {
+            return true
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+/// Collects text inside `provide { ... }` header blocks on `code`, updating `depth` across lines.
+priv fn collect_provide_headers(code: str, mut depth: i64) -> Vec<str> {
+    let headers: Vec<str> = []
+    let n = code.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        if depth == 0 {
+            let hit = find_sub(code, "provide {", pos) ?? break
+            depth = 1
+            pos = hit + 9
+        }
+        let seg_start = pos
+        let in_str = false
+        let esc = false
+        while pos < n && depth > 0 {
+            let b = code.byte(pos)
+            if in_str {
+                if esc {
+                    esc = false
+                } else if b == '\\' {
+                    esc = true
+                } else if b == '"' {
+                    in_str = false
+                }
+            } else {
+                if b == '"' {
+                    in_str = true
+                } else if b == '{' {
+                    depth += 1
+                } else if b == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        headers.push(code[seg_start..pos].clone())
+                        pos += 1
+                        break
+                    }
+                }
+            }
+            pos += 1
+        }
+        if depth > 0 {
+            headers.push(code[seg_start..n].clone())
+            break
+        }
+    }
+    headers
+}
+
+priv fn strip_vis_prefix(trimmed: str) -> str {
+    if trimmed.starts_with("pub ") {
+        return trim_ascii(trimmed[4..trimmed.len()])
+    }
+    if trimmed.starts_with("priv ") {
+        return trim_ascii(trimmed[5..trimmed.len()])
+    }
+    trimmed.clone()
+}
+
+priv fn declared_type_name(code: str) -> Option<str> {
+    let rest = strip_vis_prefix(code)
+    for kw in TYPE_DECL_KWS {
+        if rest.starts_with(kw) {
+            let start = kw.len()
+            let end = start
+            let n = rest.len()
+            while end < n && is_word_byte(rest.byte(end)) {
+                end += 1
+            }
+            if end > start {
+                return .Some(rest[start..end].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_enum_decl(code: str) -> bool {
+    let rest = strip_vis_prefix(code)
+    rest.starts_with("enum ")
+}
+
+priv fn has_custom_none_variant(code: str) -> bool {
+    if !code.starts_with("None") { return false }
+    if code.len() == 4 { return true }
+    let next = code.byte(4)
+    next == ',' || next == '{' || next == '(' || next == ' ' || next == '='
+}
+
+priv fn check_src_path_rules(mut st: LintCounts, path: str) needs { std.sys.Stdio } {
+    if !path.starts_with("src/") { return }
+    let parts: Vec<str> = []
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if path.byte(i) == '/' {
+            parts.push(path[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        parts.push(path[start..n].clone())
+    }
+    let count = parts.len()
+    if count > 4 {
+        report(mut st, path, 1, "directory nesting under src/ exceeds max depth 3")
+    }
+    for i in 1..count {
+        if i + 1 < count {
+            let seg = parts[i].clone()
+            for banned in BANNED_SRC_DIRS {
+                if seg == banned {
+                    report(mut st, path, 1, "avoid generic bucket directory '$banned/' under src/")
+                }
+            }
+        }
+    }
+    if count >= 3 {
+        let parent = parts[count - 2].clone()
+        let file = parts[count - 1].clone()
+        if file == "$parent.blood" {
+            report(mut st, path, 1, "avoid stuttering path '$parent/$file'")
+        }
+    }
+}
+
+priv fn check_blood_file(mut st: LintCounts, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match read_text_file(path) {
+        .Some(t) => t,
+        .None => {
+            report(mut st, path, 1, "failed to read UTF-8 source file")
+            return
+        }
+    }
+    st.files += 1
+    let is_test = path.ends_with("_tests.blood")
+    let is_source_pkg = path.starts_with("src/") || path.starts_with("libs/")
+    let is_main_root = path == "src/main.blood"
+    check_src_path_rules(mut st, path)
+
+    let lines = split_lines(text)
+    let line_count = lines.len()
+    let max_allowed = if is_source_pkg && !is_test { MAX_LINES_NON_TEST } else { MAX_LINES_ANY }
+    if line_count > max_allowed {
+        report(mut st, path, line_count, "exceeds $max_allowed-line limit ($line_count lines)")
+    }
+
+    let enum_depth: i64 = 0
+    let provide_depth: i64 = 0
+    let pending_budget = false
+    for idx in 0..line_count {
+        let lineno = idx + 1
+        let raw = lines[idx].clone()
+        let code = strip_line_comment(raw)
+        if code.is_empty() {
+            continue
+        }
+
+        if code.ends_with(";") {
+            report(mut st, path, lineno, "trailing semicolon ';' is disallowed in Blood")
+        }
+
+        if is_source_pkg {
+            if is_test && code.starts_with("pub ") {
+                report(mut st, path, lineno, "test file must not export 'pub' declarations")
+            }
+
+            if !is_test {
+                if declared_type_name(code) is .Some(name) {
+                    for suffix in BANNED_SUFFIXES {
+                        if name.len() > suffix.len() && name.ends_with(suffix) {
+                            report(mut st, path, lineno, "banned type suffix '$suffix' on '$name'")
+                        }
+                    }
+                }
+            }
+
+            if is_enum_decl(code) && code.contains("{") && !code.contains("}") {
+                enum_depth = 1
+            } else if enum_depth > 0 {
+                if enum_depth == 1 && has_custom_none_variant(code) {
+                    report(mut st, path, lineno, "custom enum variant 'None' is disallowed (reserve .None for Option)")
+                }
+                for j in 0..code.len() {
+                    if code.byte(j) == '{' { enum_depth += 1 }
+                    if code.byte(j) == '}' { enum_depth -= 1 }
+                }
+                if enum_depth < 0 { enum_depth = 0 }
+            }
+
+            if path.starts_with("src/") && !is_main_root && !is_test {
+                let headers = collect_provide_headers(code, mut provide_depth)
+                for header in headers {
+                    if header.contains(".Live") {
+                        report(mut st, path, lineno, "do not provide a '.Live' service inline inside src/; wire via AppServices in src/main.blood")
+                    }
+                    if contains_word(header, "AppLive") || contains_word(header, "AppDemo") {
+                        report(mut st, path, lineno, "provide AppLive/AppDemo only in src/main.blood")
+                    }
+                }
+            }
+
+            if code.contains("@budget") && code.contains("pub fn ") {
+                report(mut st, path, lineno, "keep @budget off 'pub fn'; annotate private hot-path helpers instead")
+            } else if pending_budget && code.starts_with("pub fn ") {
+                report(mut st, path, lineno, "keep @budget off 'pub fn'; annotate private hot-path helpers instead")
+            }
+            if code.contains("@budget") && !code.contains("fn ") {
+                pending_budget = true
+            } else if !code.starts_with("@") {
+                pending_budget = false
+            }
+        }
+    }
+}
+
+priv fn check_shell_or_workflow(mut st: LintCounts, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match read_text_file(path) {
+        .Some(t) => t,
+        .None => return,
+    }
+    st.files += 1
+    let lines = split_lines(text)
+    for idx in 0..lines.len() {
+        let trimmed = trim_ascii(lines[idx])
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        for tool in FORBIDDEN_SCRIPTS {
+            if contains_word(trimmed, tool) {
+                report(mut st, path, idx + 1, "forbidden scripting tool '$tool'; write repo tooling in Blood under tools/")
+            }
+        }
+    }
+}
+
+priv fn has_file_line_ref(line: str) -> bool {
+    let n = line.len()
+    for ext in FILE_LINE_EXTS {
+        let pos: u64 = 0
+        while find_sub(line, ext, pos) is .Some(idx) {
+            let d = idx + ext.len()
+            if d < n && is_digit(line.byte(d)) {
+                return true
+            }
+            pos = idx + 1
+        }
+    }
+    false
+}
+
+priv fn check_agents_md(mut st: LintCounts) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match read_text_file("AGENTS.md") {
+        .Some(t) => t,
+        .None => {
+            report(mut st, "AGENTS.md", 1, "missing AGENTS.md")
+            return
+        }
+    }
+    st.files += 1
+    if text.len() > MAX_AGENTS_MD_BYTES {
+        report(mut st, "AGENTS.md", 1, "AGENTS.md exceeds 8 KiB (${text.len()} bytes)")
+    }
+    let lines = split_lines(text)
+    for idx in 0..lines.len() {
+        if has_file_line_ref(lines[idx]) {
+            report(mut st, "AGENTS.md", idx + 1, "avoid brittle file:line references in AGENTS.md")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let st = LintCounts { files: 0, violations: 0 }
+    let all_files = list_files_recursive(".")
+
+    for path in all_files {
+        if path.ends_with(".py") || path.ends_with(".pl") {
+            report(mut st, path, 1, "Python/Perl files are forbidden; author tooling in Blood under tools/")
+            continue
+        }
+        if path.ends_with(".blood") && (path.starts_with("src/") || path.starts_with("libs/") || path.starts_with("tools/")) {
+            check_blood_file(mut st, path)
+            continue
+        }
+        if path.starts_with("scripts/") && path.ends_with(".sh") {
+            check_shell_or_workflow(mut st, path)
+            continue
+        }
+        if (path.starts_with(".github/workflows/") && (path.ends_with(".yml") || path.ends_with(".yaml")))
+            || (path.starts_with(".github/release/") && path.ends_with(".sh")) {
+            check_shell_or_workflow(mut st, path)
+        }
+    }
+
+    check_agents_md(mut st)
+
+    if st.violations > 0 {
+        std.sys.Stdio.eprintln("style-lint: ${st.violations} violation(s) across ${st.files} file(s)")
+        return 1
+    }
+    println_out("style-lint: ok (${st.files} file(s) checked)")
+    0
+}

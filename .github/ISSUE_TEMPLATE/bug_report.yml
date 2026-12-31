@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a crash, audio glitch, visual defect, or CLI/MCP issue in Pulse.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact CLI/MCP commands or UI steps to reproduce the issue.
+      placeholder: |
+        1. Run `...`
+        2. Adjust knob / invoke tool `...`
+        3. Observe `...`
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pulse & Blood versions
+      description: Output of `pulse --version` and `blood --version`.
+      placeholder: "pulse 0.1.0 / blood 0.0.28"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: macOS version & hardware
+      placeholder: "macOS 27.3.1 (Apple Silicon)"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs, screenshots, or audio QA output
+      description: Paste relevant output from `pulse ctl logs`, `pulse ctl qa`, or headless screenshot findings.
+    validations:
+      required: false
