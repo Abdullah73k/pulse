@@ -1,0 +1,539 @@
+/// 16-step multi-lane groovebox sequencer with Akai MPC swing, scale quantization,
+/// JSON serialization, and zero-allocation sample-accurate playhead stepping.
+namespace pulse
+
+pub const SEQ_STEPS: u64 = 16
+pub const SEQ_DRUM_LANES: u64 = 4
+pub const SEQ_MIN_BPM: f32 = 60.0
+pub const SEQ_MAX_BPM: f32 = 200.0
+pub const SEQ_MIN_SWING: f32 = 50.0
+pub const SEQ_MAX_SWING: f32 = 72.0
+
+/// Rhythm lane identifiers on the 16-step groovebox matrix.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrumLane {
+    Kick
+    Rim
+    Clap
+    Hat
+}
+
+pub fn DrumLane.name(lane: DrumLane) -> str {
+    match lane {
+        .Kick => "kick"
+        .Rim => "rim"
+        .Clap => "clap"
+        .Hat => "hat"
+    }
+}
+
+pub fn DrumLane.label(lane: DrumLane) -> str {
+    match lane {
+        .Kick => "KICK"
+        .Rim => "RIM"
+        .Clap => "CLAP"
+        .Hat => "HAT"
+    }
+}
+
+pub fn DrumLane.index(lane: DrumLane) -> u64 {
+    match lane {
+        .Kick => 0
+        .Rim => 1
+        .Clap => 2
+        .Hat => 3
+    }
+}
+
+pub fn DrumLane.from_index(idx: u64) -> DrumLane {
+    match idx % SEQ_DRUM_LANES {
+        0 => .Kick
+        1 => .Rim
+        2 => .Clap
+        _ => .Hat
+    }
+}
+
+pub fn DrumLane.from_name(raw: str) -> Option<DrumLane> {
+    let k = normalize_key(raw)
+    if k == "kick" || k == "bd" { return .Some(.Kick) }
+    if k == "rim" || k == "snare" || k == "sd" { return .Some(.Rim) }
+    if k == "clap" || k == "cp" { return .Some(.Clap) }
+    if k == "hat" || k == "hihat" || k == "hh" { return .Some(.Hat) }
+    .None
+}
+
+/// JSON-serializable scale selector mapping 1:1 onto `audio.ScaleKind`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScaleChoice {
+    Minor
+    Major
+    Dorian
+    Pentatonic
+    Phrygian
+    Locrian
+    HarmonicMinor
+    Diminished
+}
+
+pub fn ScaleChoice.to_audio_scale(s: ScaleChoice) -> audio.ScaleKind {
+    match s {
+        .Minor => audio.ScaleKind.Minor
+        .Major => audio.ScaleKind.Major
+        .Dorian => audio.ScaleKind.Dorian
+        .Pentatonic => audio.ScaleKind.Pentatonic
+        .Phrygian => audio.ScaleKind.Phrygian
+        .Locrian => audio.ScaleKind.Locrian
+        .HarmonicMinor => audio.ScaleKind.HarmonicMinor
+        .Diminished => audio.ScaleKind.Diminished
+    }
+}
+
+pub fn ScaleChoice.name(s: ScaleChoice) -> str {
+    match s {
+        .Minor => "minor"
+        .Major => "major"
+        .Dorian => "dorian"
+        .Pentatonic => "pentatonic"
+        .Phrygian => "phrygian"
+        .Locrian => "locrian"
+        .HarmonicMinor => "harmonic_minor"
+        .Diminished => "diminished"
+    }
+}
+
+pub fn ScaleChoice.from_name(raw: str) -> Option<ScaleChoice> {
+    let k = normalize_key(raw)
+    if k == "minor" || k == "aeolian" { return .Some(.Minor) }
+    if k == "major" || k == "ionian" { return .Some(.Major) }
+    if k == "dorian" { return .Some(.Dorian) }
+    if k == "pentatonic" || k == "pent" { return .Some(.Pentatonic) }
+    if k == "phrygian" { return .Some(.Phrygian) }
+    if k == "locrian" { return .Some(.Locrian) }
+    if k == "harmonic_minor" || k == "harmonic" { return .Some(.HarmonicMinor) }
+    if k == "diminished" || k == "octatonic" { return .Some(.Diminished) }
+    .None
+}
+
+/// Pitch class name (`0 = "C"`, `2 = "D"`, ..., `11 = "B"`).
+pub fn pitch_class_name(pc: u8) -> str {
+    match pc % 12u8 {
+        0u8 => "C"
+        1u8 => "C#"
+        2u8 => "D"
+        3u8 => "Eb"
+        4u8 => "E"
+        5u8 => "F"
+        6u8 => "F#"
+        7u8 => "G"
+        8u8 => "Ab"
+        9u8 => "A"
+        10u8 => "Bb"
+        _ => "B"
+    }
+}
+
+/// One step cell on a drum lane (`12` bytes, `@derive(Copy)`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct DrumStep {
+    pub active: bool = false
+    pub velocity: f32 = 0.82
+    pub accent: bool = false
+}
+
+/// One step cell on the melodic synth lane (`20` bytes, `@derive(Copy)`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SynthStep {
+    pub active: bool = false
+    /// 1-based scale degree (`1..=15`).
+    pub degree: u8 = 1u8
+    /// MIDI octave (`1..=6`).
+    pub octave: i32 = 3i32
+    pub velocity: f32 = 0.80
+    pub accent: bool = false
+    /// Hold length in 16th steps (`1..=4`).
+    pub gate_steps: u8 = 1u8
+}
+
+/// Serializable 16-step groovebox pattern (`Vec` lanes always normalized to 16 entries).
+@derive(Eq, Show, std.Json)
+pub struct SequencerPattern {
+    pub name: str = "Midnight Pulse"
+    pub bpm: f32 = 122.0
+    pub swing_pct: f32 = 54.0
+    pub root_pc: u8 = 2u8
+    pub scale: ScaleChoice = ScaleChoice.Minor
+    pub kick: Vec<DrumStep> = []
+    pub rim: Vec<DrumStep> = []
+    pub clap: Vec<DrumStep> = []
+    pub hat: Vec<DrumStep> = []
+    pub synth: Vec<SynthStep> = []
+}
+
+priv fn clamp_bpm(bpm: f32) -> f32 {
+    clamp_finite(bpm, SEQ_MIN_BPM, SEQ_MAX_BPM, 122.0)
+}
+
+priv fn clamp_swing(swing_pct: f32) -> f32 {
+    clamp_finite(swing_pct, SEQ_MIN_SWING, SEQ_MAX_SWING, 50.0)
+}
+
+priv fn clamp_vel(vel: f32) -> f32 {
+    clamp_finite(vel, 0.05, 1.0, 0.80)
+}
+
+priv fn clamp_oct(oct: i32) -> i32 {
+    if oct < 1i32 { 1i32 } else if oct > 6i32 { 6i32 } else { oct }
+}
+
+priv fn clamp_deg(deg: u8) -> u8 {
+    if deg < 1u8 { 1u8 } else if deg > 15u8 { 15u8 } else { deg }
+}
+
+priv fn parse_vel_char(ch: u8, fallback: f32) -> f32 {
+    if ch >= '1' && ch <= '9' {
+        return (ch - '0').to_f32() / 9.0
+    }
+    if ch == 'X' { return 1.0 }
+    if ch == 'x' { return 0.80 }
+    if ch == 'o' { return 0.40 }
+    fallback
+}
+
+/// Builds a 16-step drum lane from hit (`'X'` accent, `'x'` normal, `'o'` ghost, `'.'` rest)
+/// and optional velocity ladder strings (`'1'..'9'`).
+pub fn drum_steps_from_str(hits: str, vels: str) -> Vec<DrumStep> {
+    let out: Vec<DrumStep> = Vec.filled(SEQ_STEPS, DrumStep {})
+    if hits.is_empty() { return out }
+    for i in 0..SEQ_STEPS {
+        let ch = hits.byte(i % hits.len())
+        if ch == 'X' || ch == 'x' || ch == 'o' {
+            let def_v: f32 = if ch == 'X' { 1.0 } else if ch == 'o' { 0.42 } else { 0.80 }
+            let v_ch = if vels.is_empty() { '.' } else { vels.byte(i % vels.len()) }
+            out[i] = DrumStep {
+                active: true
+                velocity: clamp_vel(parse_vel_char(v_ch, def_v))
+                accent: ch == 'X'
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_deg_char(ch: u8) -> u8 {
+    if ch >= '1' && ch <= '9' { return ch - '0' }
+    if ch >= 'a' && ch <= 'f' { return 10u8 + (ch - 'a') }
+    0u8
+}
+
+/// Builds a 16-step synth melody lane from scale degrees (`'1'..'9'`, `'a'..'f'`, `'~'` hold, `'.'` rest).
+pub fn synth_steps_from_str(degrees: str, vels: str, base_oct: i32) -> Vec<SynthStep> {
+    let out: Vec<SynthStep> = Vec.filled(SEQ_STEPS, SynthStep {})
+    if degrees.is_empty() { return out }
+    let oct = clamp_oct(base_oct)
+    let last_active: Option<u64> = .None
+    for i in 0..SEQ_STEPS {
+        let ch = degrees.byte(i % degrees.len())
+        let deg = parse_deg_char(ch)
+        if deg > 0u8 {
+            let v_ch = if vels.is_empty() { '.' } else { vels.byte(i % vels.len()) }
+            let vel = clamp_vel(parse_vel_char(v_ch, 0.80))
+            out[i] = SynthStep {
+                active: true
+                degree: deg
+                octave: oct
+                velocity: vel
+                accent: v_ch == '9' || v_ch == 'X'
+                gate_steps: 1u8
+            }
+            last_active = .Some(i)
+        } else if ch == '~' {
+            if last_active is .Some(prev) && out[prev].gate_steps < 4u8 {
+                out[prev].gate_steps = out[prev].gate_steps + 1u8
+            }
+        }
+    }
+    out
+}
+
+priv fn pad_drum_lane(lane: [DrumStep]) -> Vec<DrumStep> {
+    let out: Vec<DrumStep> = Vec.filled(SEQ_STEPS, DrumStep {})
+    let n = if lane.len() < SEQ_STEPS { lane.len() } else { SEQ_STEPS }
+    for i in 0..n {
+        out[i] = DrumStep {
+            active: lane[i].active
+            velocity: clamp_vel(lane[i].velocity)
+            accent: lane[i].accent
+        }
+    }
+    out
+}
+
+priv fn pad_synth_lane(lane: [SynthStep]) -> Vec<SynthStep> {
+    let out: Vec<SynthStep> = Vec.filled(SEQ_STEPS, SynthStep {})
+    let n = if lane.len() < SEQ_STEPS { lane.len() } else { SEQ_STEPS }
+    for i in 0..n {
+        let g = lane[i].gate_steps
+        let safe_g = if g < 1u8 { 1u8 } else if g > 4u8 { 4u8 } else { g }
+        out[i] = SynthStep {
+            active: lane[i].active
+            degree: clamp_deg(lane[i].degree)
+            octave: clamp_oct(lane[i].octave)
+            velocity: clamp_vel(lane[i].velocity)
+            accent: lane[i].accent
+            gate_steps: safe_g
+        }
+    }
+    out
+}
+
+/// Sanitizes tempo, swing, key, and 16-step lane lengths/ranges on `pat`.
+pub fn SequencerPattern.sanitized(pat: SequencerPattern) -> SequencerPattern {
+    SequencerPattern {
+        name: pat.name.clone()
+        bpm: clamp_bpm(pat.bpm)
+        swing_pct: clamp_swing(pat.swing_pct)
+        root_pc: pat.root_pc % 12u8
+        scale: pat.scale
+        kick: pad_drum_lane(pat.kick.view_of())
+        rim: pad_drum_lane(pat.rim.view_of())
+        clap: pad_drum_lane(pat.clap.view_of())
+        hat: pad_drum_lane(pat.hat.view_of())
+        synth: pad_synth_lane(pat.synth.view_of())
+    }
+}
+
+/// Audio key for `pat` (`audio.Key`).
+pub fn SequencerPattern.audio_key(pat: SequencerPattern) -> audio.Key {
+    audio.Key { root_pc: pat.root_pc % 12u8, scale: pat.scale.to_audio_scale() }
+}
+
+/// Quantizes 1-based scale `degree` and `octave` into a MIDI note number in `pat`'s key.
+pub fn SequencerPattern.quantize_midi(pat: SequencerPattern, degree: u8, octave: i32) -> u8 {
+    pat.audio_key().degree_midi(clamp_deg(degree).to_i32(), clamp_oct(octave))
+}
+
+/// Exact frames for one swung 16th-note `step` (`0..15`) at 48 kHz; every even+odd pair sums to
+/// the exact 8th-note duration so long runs have zero tempo drift.
+pub fn SequencerPattern.step_duration_frames(pat: SequencerPattern, step: u64) -> u64 {
+    let bpm = clamp_bpm(pat.bpm).to_f64()
+    let swing = clamp_swing(pat.swing_pct).to_f64()
+    let pair_frames = std.f64.floor((60.0 * audio.SR_F64) / (bpm * 2.0) + 0.5).to_u64()
+    let even_frames = std.f64.floor(pair_frames.to_f64() * (swing / 100.0) + 0.5).to_u64()
+    let safe_even = if even_frames < 64 { 64 } else if even_frames >= pair_frames { pair_frames - 64 } else { even_frames }
+    if (step & 1) == 0 { safe_even } else { pair_frames - safe_even }
+}
+
+/// Exact total 48 kHz stereo frames for one full 16-step bar of `pat`.
+pub fn SequencerPattern.bar_frames(pat: SequencerPattern) -> u64 {
+    let bpm = clamp_bpm(pat.bpm).to_f64()
+    let pair_frames = std.f64.floor((60.0 * audio.SR_F64) / (bpm * 2.0) + 0.5).to_u64()
+    pair_frames * 8
+}
+
+pub fn SequencerPattern.to_json(pat: SequencerPattern) -> str {
+    std.json.encode<SequencerPattern>(pat)
+}
+
+pub fn SequencerPattern.from_json(raw: str) -> Option<SequencerPattern> {
+    let parsed = (try std.json.decode<SequencerPattern>(raw)).ok() ?? return .None
+    .Some(parsed.sanitized())
+}
+
+/// Events emitted on the exact frame a sequencer step triggers (`56` bytes, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct StepTrigger {
+    pub step: u64 = 0
+    pub kick_vel: f32 = 0.0
+    pub rim_vel: f32 = 0.0
+    pub clap_vel: f32 = 0.0
+    pub hat_vel: f32 = 0.0
+    pub hat_open: bool = false
+    pub synth_on: bool = false
+    pub synth_midi: f32 = 62.0
+    pub synth_vel: f32 = 0.0
+    pub synth_gate_frames: u64 = 0
+    pub seed: u64 = 0x5075_6C73u64
+}
+
+/// Live playhead and editable pattern state for the 16-step groovebox.
+pub struct SequencerState {
+    pub pattern: SequencerPattern
+    pub playing: bool = false
+    pub current_step: u64 = 0
+    pub bar_count: u64 = 0
+    pub sample_in_step: u64 = 0
+    pub step_len_frames: u64 = 5902
+    pub triggered_first: bool = false
+    pub total_steps: u64 = 0
+    pub seed: u64 = 0x5075_6C73u64
+}
+
+pub fn SequencerState.new(pattern: SequencerPattern) -> SequencerState {
+    let clean = pattern.sanitized()
+    let len0 = clean.step_duration_frames(0)
+    SequencerState {
+        pattern: clean
+        step_len_frames: len0
+    }
+}
+
+pub fn SequencerState.reset_playhead(mut s: SequencerState) {
+    s.current_step = 0
+    s.bar_count = 0
+    s.sample_in_step = 0
+    s.triggered_first = false
+    s.total_steps = 0
+    s.step_len_frames = s.pattern.step_duration_frames(0)
+}
+
+pub fn SequencerState.set_playing(mut s: SequencerState, playing: bool) {
+    if playing && !s.playing {
+        s.reset_playhead()
+    }
+    s.playing = playing
+}
+
+pub fn SequencerState.set_pattern(mut s: SequencerState, pattern: SequencerPattern) {
+    s.pattern = pattern.sanitized()
+    s.step_len_frames = s.pattern.step_duration_frames(s.current_step)
+}
+
+pub fn SequencerState.set_bpm(mut s: SequencerState, bpm: f32) {
+    s.pattern.bpm = clamp_bpm(bpm)
+    s.step_len_frames = s.pattern.step_duration_frames(s.current_step)
+}
+
+pub fn SequencerState.set_swing(mut s: SequencerState, swing_pct: f32) {
+    s.pattern.swing_pct = clamp_swing(swing_pct)
+    s.step_len_frames = s.pattern.step_duration_frames(s.current_step)
+}
+
+pub fn SequencerState.set_key(mut s: SequencerState, root_pc: u8, scale: ScaleChoice) {
+    s.pattern.root_pc = root_pc % 12u8
+    s.pattern.scale = scale
+}
+
+pub fn SequencerState.toggle_drum(mut s: SequencerState, lane: DrumLane, step: u64) {
+    let idx = step % SEQ_STEPS
+    match lane {
+        .Kick => s.pattern.kick[idx].active = !s.pattern.kick[idx].active
+        .Rim => s.pattern.rim[idx].active = !s.pattern.rim[idx].active
+        .Clap => s.pattern.clap[idx].active = !s.pattern.clap[idx].active
+        .Hat => s.pattern.hat[idx].active = !s.pattern.hat[idx].active
+    }
+}
+
+pub fn SequencerState.set_drum_step(mut s: SequencerState, lane: DrumLane, step: u64, value: DrumStep) {
+    let idx = step % SEQ_STEPS
+    let cell = DrumStep {
+        active: value.active
+        velocity: clamp_vel(value.velocity)
+        accent: value.accent
+    }
+    match lane {
+        .Kick => s.pattern.kick[idx] = cell
+        .Rim => s.pattern.rim[idx] = cell
+        .Clap => s.pattern.clap[idx] = cell
+        .Hat => s.pattern.hat[idx] = cell
+    }
+}
+
+pub fn SequencerState.toggle_synth(mut s: SequencerState, step: u64) {
+    let idx = step % SEQ_STEPS
+    s.pattern.synth[idx].active = !s.pattern.synth[idx].active
+}
+
+pub fn SequencerState.set_synth_step(mut s: SequencerState, step: u64, value: SynthStep) {
+    let idx = step % SEQ_STEPS
+    let g = if value.gate_steps < 1u8 { 1u8 } else if value.gate_steps > 4u8 { 4u8 } else { value.gate_steps }
+    s.pattern.synth[idx] = SynthStep {
+        active: value.active
+        degree: clamp_deg(value.degree)
+        octave: clamp_oct(value.octave)
+        velocity: clamp_vel(value.velocity)
+        accent: value.accent
+        gate_steps: g
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_step_seed(base: u64, step: u64, total: u64) -> u64 {
+    let x = base ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ total.wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    let y = (x ^ (x >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    let z = (y ^ (y >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_step_trigger(s: SequencerState, step: u64) -> StepTrigger {
+    let k = s.pattern.kick[step]
+    let r = s.pattern.rim[step]
+    let c = s.pattern.clap[step]
+    let h = s.pattern.hat[step]
+    let sy = s.pattern.synth[step]
+
+    let k_vel: f32 = if k.active { if k.accent { 1.0 } else { k.velocity } } else { 0.0 }
+    let r_vel: f32 = if r.active { if r.accent { 1.0 } else { r.velocity } } else { 0.0 }
+    let c_vel: f32 = if c.active { if c.accent { 1.0 } else { c.velocity } } else { 0.0 }
+    let h_vel: f32 = if h.active { if h.accent { 1.0 } else { h.velocity } } else { 0.0 }
+
+    let sy_midi: f32 = if sy.active {
+        s.pattern.quantize_midi(sy.degree, sy.octave).to_f32()
+    } else {
+        62.0
+    }
+    let sy_vel: f32 = if sy.active {
+        let boost: f32 = if sy.accent { 1.15 } else { 1.0 }
+        clamp_finite(sy.velocity * boost, 0.05, 1.15, 0.80)
+    } else {
+        0.0
+    }
+    let gate_steps = if sy.gate_steps < 1u8 { 1u64 } else { sy.gate_steps.to_u64() }
+    let gate_frames: u64 = if sy.active {
+        let sum: u64 = 0
+        for off in 0..gate_steps {
+            sum += s.pattern.step_duration_frames((step + off) % SEQ_STEPS)
+        }
+        (sum * 85) / 100
+    } else {
+        0
+    }
+
+    StepTrigger {
+        step
+        kick_vel: k_vel
+        rim_vel: r_vel
+        clap_vel: c_vel
+        hat_vel: h_vel
+        hat_open: h.active && h.accent
+        synth_on: sy.active
+        synth_midi: sy_midi
+        synth_vel: sy_vel
+        synth_gate_frames: gate_frames
+        seed: mix_step_seed(s.seed, step, s.total_steps)
+    }
+}
+
+/// Advances the playhead by one 48 kHz sample frame, emitting a `StepTrigger` on step boundaries.
+pub fn SequencerState.advance_frame(mut s: SequencerState) -> Option<StepTrigger> {
+    if !s.playing { return .None }
+    if !s.triggered_first {
+        s.triggered_first = true
+        s.step_len_frames = s.pattern.step_duration_frames(s.current_step)
+        s.sample_in_step = 1
+        s.total_steps += 1
+        return .Some(build_step_trigger(s, s.current_step))
+    }
+    if s.sample_in_step >= s.step_len_frames {
+        s.sample_in_step = 1
+        let next = (s.current_step + 1) % SEQ_STEPS
+        if next == 0 { s.bar_count += 1 }
+        s.current_step = next
+        s.step_len_frames = s.pattern.step_duration_frames(next)
+        s.total_steps += 1
+        return .Some(build_step_trigger(s, next))
+    }
+    s.sample_in_step += 1
+    .None
+}

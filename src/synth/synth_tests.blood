@@ -1,0 +1,474 @@
+/// Deterministic tests for Pulse's pure-Blood synthesizer engine, presets, sequencer, and codegen.
+/// Zero `pub` declarations (verified by `tools/style_lint.blood`).
+namespace pulse
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && (a - b).abs() <= eps
+}
+
+priv fn analyze_buffer(buf: audio.Buffer) -> (bool, f32, f32) {
+    let n = buf.samples.len()
+    if n == 0 { return (true, 0.0, 0.0) }
+    let all_finite = true
+    let peak: f32 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let s = buf.samples[i]
+        if !std.f32.is_finite(s) {
+            all_finite = false
+        } else {
+            let a = s.abs()
+            if a > peak { peak = a }
+            let d = s.to_f64()
+            sq += d * d
+        }
+    }
+    let rms = std.f64.sqrt(sq / n.to_f64()).to_f32()
+    (all_finite, peak, rms)
+}
+
+priv fn diff_rms(a: audio.Buffer, b: audio.Buffer) -> f32 {
+    let n = if a.samples.len() < b.samples.len() { a.samples.len() } else { b.samples.len() }
+    if n == 0 { return 0.0 }
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let d = (a.samples[i] - b.samples[i]).to_f64()
+        sq += d * d
+    }
+    std.f64.sqrt(sq / n.to_f64()).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_audio_loop(mut eng: SynthEngine, blocks: u64) -> (bool, f32) {
+    let buf: [f32; 512] = [0.0; 512]
+    let scope: [f32; 256] = [0.0; 256]
+    let ok = true
+    let max_pk: f32 = 0.0
+    for _ in 0..blocks {
+        eng.render_block(mut buf, 256)
+        for i in 0..512 {
+            let s = buf[i]
+            if !std.f32.is_finite(s) { ok = false }
+            let a = s.abs()
+            if a > max_pk { max_pk = a }
+        }
+        let copied = eng.copy_scope_into(mut scope)
+        if copied == 0 { ok = false }
+    }
+    (ok, max_pk)
+}
+
+test "params: engines, 24 parameter specs, normalization, key aliases, formatting, and JSON" {
+    assert(ENGINE_COUNT == 6)
+    assert(PARAM_COUNT == 24)
+    for i in 0..ENGINE_COUNT {
+        let k = EngineKind.from_index(i)
+        assert(k.index() == i)
+        assert(k.label().len() > 0)
+        let parsed = EngineKind.from_name(k.name()) ?? { assert(false); return }
+        assert(parsed == k)
+    }
+    assert(EngineKind.from_name("chip") == .Some(.Chiptune))
+    assert(EngineKind.from_name("vocal") == .Some(.Choir))
+    assert(EngineKind.from_name("unknown_engine") is .None)
+
+    let ids = all_param_ids()
+    assert(ids.len() == PARAM_COUNT)
+    let p = SynthParams.default()
+    for i in 0..PARAM_COUNT {
+        let id = ids[i]
+        let spec = param_spec(id)
+        assert(spec.min_val < spec.max_val)
+        assert(spec.default_val >= spec.min_val && spec.default_val <= spec.max_val)
+        assert(spec.label.len() > 0 && spec.section.label().len() > 0)
+
+        let looked = param_from_key(spec.key) ?? { assert(false); return }
+        assert(looked == id)
+
+        // Round-trip normalized <-> display units at 0%, 25%, 50%, 75%, 100%.
+        let probes: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+        for pi in 0..5 {
+            let t = probes[pi]
+            let val = param_from_normalized(id, t)
+            assert(val >= spec.min_val - 0.001 && val <= spec.max_val + 0.001)
+            let back = param_to_normalized(id, val)
+            assert(approx_eq(back, t, 0.015))
+        }
+
+        // Clamping + NaN/Inf resilience.
+        p.set_value(id, 1.0 / 0.0)
+        assert(std.f32.is_finite(p.value(id)))
+        assert(approx_eq(p.value(id), spec.default_val, 0.001))
+        p.set_value(id, -99999.0)
+        assert(approx_eq(p.value(id), spec.min_val, 0.001))
+        p.set_value(id, 999999.0)
+        assert(approx_eq(p.value(id), spec.max_val, 0.001))
+        p.set_normalized(id, 0.5)
+        let tol: f32 = if id is .OscShape { 0.20 } else if id is .Unison { 0.10 } else { 0.02 }
+        assert(approx_eq(p.normalized(id), 0.5, tol))
+        assert(p.format_value(id).len() > 0)
+    }
+
+    // Alias lookups and set_by_key / value_by_key.
+    assert(param_from_key("cutoff") == .Some(.CutoffHz))
+    assert(param_from_key("res") == .Some(.Resonance))
+    assert(param_from_key("reverb") == .Some(.ReverbMix))
+    assert(param_from_key("master") == .Some(.MasterGain))
+    assert(param_from_key("nonexistent_knob") is .None)
+    assert(p.set_by_key("cutoff", 1850.0))
+    assert(!p.set_by_key("nope", 1.0))
+    let got_cut = p.value_by_key("cutoff_hz") ?? { assert(false); return }
+    assert(approx_eq(got_cut, 1850.0, 0.5))
+    assert(p.value_by_key("nope") is .None)
+
+    // JSON round-trip and patch bridges.
+    let encoded = p.to_json()
+    let decoded = SynthParams.from_json(encoded) ?? { assert(false); return }
+    assert(decoded.engine == p.engine)
+    assert(approx_eq(decoded.cutoff_hz, p.cutoff_hz, 0.5))
+    assert(approx_eq(decoded.master_gain, p.master_gain, 0.002))
+    assert(SynthParams.from_json("{bad json") is .None)
+
+    let _ = p.audio_osc_shape()
+    let _ = p.audio_fm_algo()
+    let _ = p.audio_chip_wave()
+    let _ = p.to_analog_patch()
+    let _ = p.to_reese_tone()
+    let _ = p.to_fm_patch()
+}
+
+test "presets: all 10 presets span all 6 engines and all 4 patterns are valid" {
+    assert(preset_count() == PRESET_COUNT)
+    assert(PRESET_COUNT >= 10)
+    let names = preset_names()
+    assert(names.len() == PRESET_COUNT)
+
+    let seen: [bool; 6] = [false; 6]
+    let ids = all_param_ids()
+    for i in 0..PRESET_COUNT {
+        let entry = preset_at(i)
+        assert(entry.name == names[i])
+        assert(entry.category.len() > 0 && entry.description.len() > 0)
+        seen[entry.params.engine.index()] = true
+
+        let found = preset_by_name(entry.name) ?? { assert(false); return }
+        assert(found.name == entry.name)
+        for pi in 0..PARAM_COUNT {
+            let id = ids[pi]
+            let spec = param_spec(id)
+            let v = entry.params.value(id)
+            assert(std.f32.is_finite(v) && v >= spec.min_val && v <= spec.max_val)
+        }
+    }
+    assert(preset_by_name("crimson moon") is .Some(_))
+    assert(preset_by_name("does not exist") is .None)
+    for ei in 0..ENGINE_COUNT {
+        assert(seen[ei])
+    }
+
+    assert(pattern_count() == PATTERN_COUNT)
+    assert(PATTERN_COUNT == 4)
+    for i in 0..PATTERN_COUNT {
+        let pat = pattern_at(i)
+        assert(pat.name.len() > 0)
+        assert(pat.bpm >= SEQ_MIN_BPM && pat.bpm <= SEQ_MAX_BPM)
+        assert(pat.swing_pct >= SEQ_MIN_SWING && pat.swing_pct <= SEQ_MAX_SWING)
+        assert(pat.kick.len() == SEQ_STEPS && pat.rim.len() == SEQ_STEPS)
+        assert(pat.clap.len() == SEQ_STEPS && pat.hat.len() == SEQ_STEPS)
+        assert(pat.synth.len() == SEQ_STEPS)
+        assert(pattern_by_name(pat.name) is .Some(_))
+    }
+    assert(pattern_by_name("no_such_pattern") is .None)
+}
+
+test "sequencer: zero-drift swing math, scale quantizer, JSON, and 16-step wrap" {
+    assert(SEQ_DRUM_LANES == 4)
+    for i in 0..SEQ_DRUM_LANES {
+        let lane = DrumLane.from_index(i)
+        assert(lane.index() == i && lane.label().len() > 0)
+        assert(DrumLane.from_name(lane.name()) == .Some(lane))
+    }
+    assert(DrumLane.from_name("snare") == .Some(.Rim))
+    assert(DrumLane.from_name("hihat") == .Some(.Hat))
+    assert(DrumLane.from_name("cowbell") is .None)
+
+    let scales: [ScaleChoice; 6] = [.Minor, .Dorian, .Phrygian, .HarmonicMinor, .Pentatonic, .Major]
+    for i in 0..6 {
+        let sc = scales[i]
+        let _ = sc.to_audio_scale()
+        assert(ScaleChoice.from_name(sc.name()) == .Some(sc))
+    }
+    assert(ScaleChoice.from_name("unknown") is .None)
+    for pc in 0u8..12u8 {
+        assert(pitch_class_name(pc).len() > 0)
+    }
+
+    // Zero-drift swing verification across BPMs and swing values.
+    let bpms: [f32; 4] = [80.0, 120.0, 128.0, 174.0]
+    let swings: [f32; 4] = [50.0, 56.0, 62.0, 72.0]
+    let pat = pattern_at(0)
+    for bi in 0..4 {
+        for si in 0..4 {
+            pat.bpm = bpms[bi]
+            pat.swing_pct = swings[si]
+            let even_f = pat.step_duration_frames(0)
+            let odd_f = pat.step_duration_frames(1)
+            if swings[si] > 50.5 {
+                assert(even_f > odd_f)
+            } else {
+                assert(even_f == odd_f)
+            }
+            let sum: u64 = 0
+            for st in 0..SEQ_STEPS {
+                sum += pat.step_duration_frames(st)
+            }
+            assert(sum == pat.bar_frames())
+            assert(sum == (even_f + odd_f) * 8)
+        }
+    }
+
+    // Key quantization: C Minor (root 0), degree 1 @ oct 4 = MIDI 60 (C4), degree 3 = Eb4 (63).
+    pat.root_pc = 0u8
+    pat.scale = .Minor
+    assert(pat.quantize_midi(1u8, 4) == 60u8)
+    assert(pat.quantize_midi(3u8, 4) == 63u8)
+    assert(pat.quantize_midi(5u8, 4) == 67u8)
+
+    // JSON round-trip and short-lane sanitization.
+    let json = pat.to_json()
+    let restored = SequencerPattern.from_json(json) ?? { assert(false); return }
+    assert(restored.name == pat.name)
+    assert(restored.kick.len() == SEQ_STEPS && restored.synth.len() == SEQ_STEPS)
+    assert(SequencerPattern.from_json("not json") is .None)
+
+    // Live stepping for one full bar triggers 16 steps and wraps to step 0.
+    let seq = SequencerState.new(pattern_at(0))
+    seq.set_bpm(120.0)
+    seq.set_swing(58.0)
+    seq.set_key(2u8, .Dorian)
+    seq.toggle_drum(.Kick, 1)
+    seq.set_drum_step(.Clap, 2, DrumStep { active: true, velocity: 0.9, accent: true })
+    seq.toggle_synth(1)
+    seq.set_synth_step(3, SynthStep { active: true, degree: 5u8, octave: 4, velocity: 0.85, accent: false, gate_steps: 2u8 })
+
+    // Stopped sequencer emits no triggers.
+    assert(seq.advance_frame() is .None)
+
+    seq.set_playing(true)
+    let bar = seq.pattern.bar_frames()
+    let fired: u64 = 0
+    for _ in 0..bar {
+        if seq.advance_frame() is .Some(_) {
+            fired += 1
+        }
+    }
+    assert(fired == SEQ_STEPS)
+    assert(seq.total_steps == SEQ_STEPS)
+    assert(seq.current_step == 15)
+    // First frame of bar 2 wraps cleanly to step 0.
+    let wrap_trig = seq.advance_frame() ?? { assert(false); return }
+    assert(wrap_trig.step == 0)
+    seq.reset_playhead()
+    assert(seq.current_step == 0 && seq.total_steps == 0)
+}
+
+test "engine: every EngineKind renders finite, non-silent, non-clipping stereo audio" {
+    for ei in 0..ENGINE_COUNT {
+        let kind = EngineKind.from_index(ei)
+        let eng = SynthEngine.new(0x1234_5678u64 + ei)
+        eng.set_engine(kind)
+        // Use a moderately fast attack and open filter so every engine blooms within 300ms.
+        eng.set_param(.AttackMs, 8.0)
+        eng.set_param(.CutoffHz, 4200.0)
+        eng.set_param(.MasterGain, 0.82)
+
+        let midi: f32 = if kind is .Reese { 38.0 } else { 60.0 }
+        eng.note_on(midi, 0.90)
+        if !(kind is .Reese) {
+            eng.note_on(midi + 7.0, 0.82)
+        }
+        assert(eng.active_voices() >= 1)
+
+        let buf = eng.render_to_buffer(16384)
+        let (ok, peak, rms) = analyze_buffer(buf)
+        assert(ok)
+        assert(rms > 0.005)
+        assert(peak <= 0.96)
+
+        eng.note_off(midi)
+        eng.all_notes_off()
+        eng.reset()
+        assert(eng.active_voices() == 0)
+        let silent = eng.render_to_buffer(512)
+        let (sok, spk, _) = analyze_buffer(silent)
+        assert(sok && spk < 0.0001)
+    }
+}
+
+test "engine: all 10 curated presets and all drum pads render clean audible stereo" {
+    for i in 0..PRESET_COUNT {
+        let entry = preset_at(i)
+        let eng = SynthEngine.with_preset(entry.name, 0xCAFE_0000u64 + i)
+        assert(eng.params().engine == entry.params.engine)
+        let midi: f32 = if entry.params.engine is .Reese { 36.0 } else { 57.0 }
+        eng.note_on(midi, 0.88)
+        let buf = eng.render_to_buffer(14400)
+        let (ok, peak, rms) = analyze_buffer(buf)
+        assert(ok)
+        assert(rms > 0.004)
+        assert(peak <= 0.96)
+    }
+
+    // Verify all 4 studio drum lanes (plus open hat) produce clean audio with no clip samples needed.
+    for li in 0..SEQ_DRUM_LANES {
+        let lane = DrumLane.from_index(li)
+        let eng = SynthEngine.new(0xBEEF_0000u64 + li)
+        eng.trigger_drum(lane, 0.95, false)
+        let buf = eng.render_to_buffer(8192)
+        let (ok, peak, rms) = analyze_buffer(buf)
+        assert(ok)
+        assert(rms > 0.004)
+        assert(peak <= 0.96)
+    }
+    let eng_oh = SynthEngine.new(0xBEEF_9999u64)
+    eng_oh.trigger_drum(.Hat, 0.92, true)
+    let buf_oh = eng_oh.render_to_buffer(8192)
+    let (oh_ok, oh_pk, oh_rms) = analyze_buffer(buf_oh)
+    assert(oh_ok && oh_rms > 0.003 && oh_pk <= 0.96)
+}
+
+test "engine: parameter mutations audibly change rendered output" {
+    // 1. Filter cutoff: dark (220 Hz) vs bright (12 kHz).
+    let dark = SynthEngine.with_preset("Crimson Moon", 42)
+    dark.set_param(.CutoffHz, 220.0)
+    dark.set_param(.FilterEnv, 0.1)
+    dark.set_param(.ReverbMix, 0.0)
+    dark.set_param(.DelayMix, 0.0)
+    dark.note_on(57.0, 0.90)
+    let b_dark = dark.render_to_buffer(12288)
+
+    let bright = SynthEngine.with_preset("Crimson Moon", 42)
+    bright.set_param(.CutoffHz, 12000.0)
+    bright.set_param(.FilterEnv, 0.1)
+    bright.set_param(.ReverbMix, 0.0)
+    bright.set_param(.DelayMix, 0.0)
+    bright.note_on(57.0, 0.90)
+    let b_bright = bright.render_to_buffer(12288)
+    assert(diff_rms(b_dark, b_bright) > 0.015)
+
+    // 2. Master gain: quiet (0.20) vs loud (0.95).
+    let quiet = SynthEngine.with_preset("Juno Velvet", 77)
+    quiet.set_param(.MasterGain, 0.20)
+    quiet.note_on(60.0, 0.85)
+    let (_, _, rms_q) = analyze_buffer(quiet.render_to_buffer(12288))
+
+    let loud = SynthEngine.with_preset("Juno Velvet", 77)
+    loud.set_param(.MasterGain, 0.95)
+    loud.note_on(60.0, 0.85)
+    let (_, _, rms_l) = analyze_buffer(loud.render_to_buffer(12288))
+    assert(rms_l > rms_q * 2.0)
+
+    // 3. Reverb wet tail vs completely dry after short staccato release.
+    let dry = SynthEngine.with_preset("FM Crystal Bell", 99)
+    dry.set_param(.DecayMs, 80.0)
+    dry.set_param(.ReleaseMs, 40.0)
+    dry.set_param(.ReverbMix, 0.0)
+    dry.set_param(.DelayMix, 0.0)
+    dry.note_on(72.0, 0.90)
+    let _ = dry.render_to_buffer(4096)
+    dry.note_off(72.0)
+    let _ = dry.render_to_buffer(8192)
+    let (_, _, tail_dry) = analyze_buffer(dry.render_to_buffer(12288))
+
+    let wet = SynthEngine.with_preset("FM Crystal Bell", 99)
+    wet.set_param(.DecayMs, 80.0)
+    wet.set_param(.ReleaseMs, 40.0)
+    wet.set_param(.ReverbMix, 0.85)
+    wet.set_param(.ReverbDecay, 4.5)
+    wet.set_param(.DelayMix, 0.0)
+    wet.note_on(72.0, 0.90)
+    let _ = wet.render_to_buffer(4096)
+    wet.note_off(72.0)
+    let _ = wet.render_to_buffer(8192)
+    let (_, _, tail_wet) = analyze_buffer(wet.render_to_buffer(12288))
+    assert(tail_wet > tail_dry * 2.0 && tail_wet > 0.002)
+
+    // 4. Normalized setter updates Chorus + Delay + Warmth and alters output.
+    let fx_a = SynthEngine.with_preset("Midnight Glass", 101)
+    fx_a.set_param_normalized(.ChorusMix, 0.0)
+    fx_a.set_param_normalized(.DelayMix, 0.0)
+    fx_a.set_param_normalized(.Warmth, 0.0)
+    fx_a.note_on(64.0, 0.88)
+    let b_fx_a = fx_a.render_to_buffer(16384)
+
+    let fx_b = SynthEngine.with_preset("Midnight Glass", 101)
+    fx_b.set_param_normalized(.ChorusMix, 0.9)
+    fx_b.set_param_normalized(.DelayMix, 0.7)
+    fx_b.set_param_normalized(.Warmth, 0.9)
+    fx_b.note_on(64.0, 0.88)
+    let b_fx_b = fx_b.render_to_buffer(16384)
+    assert(diff_rms(b_fx_a, b_fx_b) > 0.01)
+}
+
+test "engine: sequencer playback, meters, 256-sample scope, and zero-alloc render budget" {
+    let eng = SynthEngine.with_preset("Crimson Moon", 2026)
+    eng.load_pattern(pattern_at(0))
+    eng.set_playing(true)
+
+    // Render 96 blocks of 256 frames (24,576 frames = 512 ms) under @budget(max_heap_allocs: 0).
+    let (ok, pk) = run_zero_alloc_audio_loop(mut eng, 96)
+    assert(ok)
+    assert(pk > 0.05 && pk <= 0.96)
+
+    let m = eng.meters()
+    assert(m.playing)
+    assert(m.peak_l > 0.02 && m.peak_r > 0.02)
+    assert(m.stem_drums > 0.01 && m.stem_master > 0.05)
+    let stems = m.stem_levels()
+    assert(stems.len() == STEM_COUNT)
+    for i in 0..STEM_COUNT {
+        assert(std.f32.is_finite(stems[i]) && stems[i] >= 0.0 && stems[i] <= 1.0)
+    }
+
+    let snap = eng.scope_snapshot()
+    assert(snap.samples.len() == SCOPE_LEN)
+    let nonzero: u64 = 0
+    for i in 0..SCOPE_LEN {
+        assert(std.f32.is_finite(snap.samples[i]))
+        if snap.samples[i].abs() > 0.001 { nonzero += 1 }
+    }
+    assert(nonzero > 32)
+
+    eng.set_playing(false)
+    assert(!eng.meters().playing)
+}
+
+test "codegen: emits runnable pkg/audio Blood code across all 6 engines and step patterns" {
+    let pat = pattern_at(0)
+    let (k_hits, k_vels) = drum_lane_step_strings(pat.kick.view_of())
+    assert(k_hits.len() == SEQ_STEPS && k_vels.len() == SEQ_STEPS)
+    let (s_degs, s_vels, s_oct) = synth_lane_step_strings(pat.synth.view_of())
+    assert(s_degs.len() == SEQ_STEPS && s_vels.len() == SEQ_STEPS && s_oct >= 1 && s_oct <= 6)
+
+    for ei in 0..ENGINE_COUNT {
+        let kind = EngineKind.from_index(ei)
+        let p = SynthParams.default()
+        p.engine = kind
+        p.preset_name = "Test ${kind.label()}"
+        let code = generate_blood_code(p, pat)
+        assert(code.contains("namespace pulse_export"))
+        assert(code.contains("audio.Score.new"))
+        assert(code.contains("audio.encode_wav_i24"))
+        assert(code.contains("std.sys.Fs.write(path, wav)?"))
+        assert(code.contains(p.preset_name))
+        assert(code.contains(k_hits))
+        match kind {
+            .Analog => assert(code.contains("AnalogPolySynth") && code.contains("render_stereo_add") && code.contains(s_degs))
+            .Fm => assert(code.contains("glass_fm_pluck") && code.contains(s_degs))
+            .Reese => assert(code.contains("sc.reese(") && code.contains(s_degs))
+            .Pluck => assert(code.contains("sc.string_plucks(") && code.contains(s_degs))
+            .Chiptune => assert(code.contains("sc.chip(") && code.contains(s_degs))
+            .Choir => assert(code.contains("sc.vocal_chord_ns("))
+        }
+    }
+}

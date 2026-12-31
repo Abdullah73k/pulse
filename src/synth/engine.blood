@@ -1,0 +1,713 @@
+/// Real-time 48 kHz stereo pure-Blood multi-engine synthesizer (`SynthEngine`):
+/// composes `pkg/audio`'s AnalogPolySynth, 4-Op FM, ReeseBass, Karplus-Strong Pluck,
+/// 8-Bit Chiptune, 5-Formant SATB Choir, HybridDrumRack, and full studio FX rack
+/// (EnsembleChorus, TapeDrift, PingPongDelay, HouseholderFdnReverb, TapeSaturator,
+/// SidechainDucker, MonoBassCrossover, GlueCompressor, soft ceiling limiter) with
+/// zero audio-thread heap allocations and live oscilloscope/stem meter telemetry.
+namespace pulse
+
+pub const FM_POOL_SIZE: u64 = 16
+pub const PLUCK_POOL_SIZE: u64 = 12
+pub const CHIP_POOL_SIZE: u64 = 12
+pub const VOCAL_POOL_SIZE: u64 = 8
+pub const SCOPE_LEN: u64 = 256
+pub const STEM_COUNT: u64 = 6
+
+/// Compact per-block level and transport telemetry (`52` bytes, `@derive(Copy, std.Json)`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct MeterSnapshot {
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub stem_analog: f32 = 0.0
+    pub stem_fm: f32 = 0.0
+    pub stem_drums: f32 = 0.0
+    pub stem_bass: f32 = 0.0
+    pub stem_fx: f32 = 0.0
+    pub stem_master: f32 = 0.0
+    pub active_voices: u32 = 0u32
+    pub current_step: u32 = 0u32
+    pub playing: bool = false
+}
+
+/// Returns the 6 normalized stem meters in `[analog, fm, drums, bass, fx, master]` order.
+pub fn MeterSnapshot.stem_levels(m: MeterSnapshot) -> [f32; 6] {
+    [m.stem_analog, m.stem_fm, m.stem_drums, m.stem_bass, m.stem_fx, m.stem_master]
+}
+
+/// Owned oscilloscope and meter snapshot for UI rendering and JSON telemetry endpoints.
+@derive(Eq, Show, std.Json)
+pub struct ScopeSnapshot {
+    pub samples: Vec<f32>
+    pub meters: MeterSnapshot
+}
+
+/// Real-time smoothed scalar targets cached on `SynthEngine` so render loops stay zero-alloc.
+@derive(Copy)
+priv struct EngineSmooth {
+    priv chorus_mix: f32 = 0.32
+    priv delay_mix: f32 = 0.22
+    priv reverb_mix: f32 = 0.30
+    priv warmth: f32 = 0.35
+    priv master_gain: f32 = 0.82
+    priv drift: f32 = 0.32
+}
+
+/// Live 48 kHz stereo synthesizer and groovebox engine.
+pub struct SynthEngine {
+    priv params: SynthParams
+    priv analog_patch: audio.AnalogPatch
+    priv fm_patch: audio.FmPatch
+    priv reese_tone: audio.ReeseTone
+    priv smooth: EngineSmooth
+
+    priv analog: audio.AnalogPolySynth
+    priv fm_voices: Vec<audio.FmVoice>
+    priv fm_notes: [f32; 16]
+    priv reese: audio.ReeseBass
+    priv reese_note: f32
+    priv pluck_voices: Vec<audio.PluckVoice>
+    priv pluck_rem: [u32; 12]
+    priv chip_voices: Vec<audio.ChipVoice>
+    priv chip_rem: [u32; 12]
+    priv vocal_voices: Vec<audio.VocalVoice>
+    priv vocal_rem: [u32; 8]
+    priv drums: audio.HybridDrumRack
+    priv drum_shaper: audio.TransientShaper
+    priv ducker: audio.SidechainDucker
+
+    priv chorus: audio.EnsembleChorus
+    priv tape_drift: audio.TapeDrift
+    priv delay: audio.PingPongDelay
+    priv reverb: audio.HouseholderFdnReverb
+    priv saturator: audio.TapeSaturator
+    priv mono_low: audio.MonoBassCrossover
+    priv glue: audio.GlueCompressor
+
+    pub sequencer: SequencerState
+    priv seq_gate_rem: u64
+    priv seq_active_midi: Option<f32>
+
+    priv scope_ring: audio.Ring
+    priv meters: MeterSnapshot
+    priv frame_cursor: u64
+    priv voice_seed: u64
+}
+
+priv fn build_vocal_pool() -> Vec<audio.VocalVoice> {
+    let out: Vec<audio.VocalVoice> = Vec.with_capacity(VOCAL_POOL_SIZE)
+    let parts: [audio.VoicePart; 4] = [.Soprano, .Alto, .Tenor, .Bass]
+    for i in 0..VOCAL_POOL_SIZE {
+        let v = audio.VocalVoice.new_part(parts[i % 4])
+        v.set_breath_tilt(0.60)
+        out.push(v)
+    }
+    out
+}
+
+priv fn delay_ms_for_bpm(bpm: f32) -> f32 {
+    let beat_ms = 60000.0 / clamp_finite(bpm, SEQ_MIN_BPM, SEQ_MAX_BPM, 122.0)
+    clamp_finite(beat_ms * 0.75, 40.0, 1200.0, 368.0)
+}
+
+/// Constructs a ready-to-render `SynthEngine` loaded with the default "Crimson Moon" preset
+/// and "Midnight Pulse" 16-step pattern.
+pub fn SynthEngine.new(seed: u64 = 0x5075_6C73u64) -> SynthEngine {
+    let p = preset_at(0).params
+    let pat = pattern_at(0)
+    let ap = p.to_analog_patch()
+    let fp = p.to_fm_patch()
+    let rt = p.to_reese_tone()
+    let rev = audio.HouseholderFdnReverb.new(p.reverb_decay, 16.0, 0.48)
+    rev.set_size(1.18)
+    rev.set_early_level(0.28)
+    rev.set_input_hpf_hz(140.0)
+    let dly = audio.PingPongDelay.new(delay_ms_for_bpm(pat.bpm), p.delay_feedback)
+    let reese = audio.ReeseBass.new()
+    reese.set_tone(rt)
+    reese.set_release(p.release_ms)
+
+    SynthEngine {
+        params: p.clone()
+        analog_patch: ap.clone()
+        fm_patch: fp.clone()
+        reese_tone: rt
+        smooth: EngineSmooth {
+            chorus_mix: p.chorus_mix
+            delay_mix: p.delay_mix
+            reverb_mix: p.reverb_mix
+            warmth: p.warmth
+            master_gain: p.master_gain
+            drift: p.drift
+        }
+        analog: audio.AnalogPolySynth.new(ap, seed)
+        fm_voices: Vec.filled(FM_POOL_SIZE, audio.FmVoice.new())
+        fm_notes: [0.0; 16]
+        reese
+        reese_note: 0.0
+        pluck_voices: audio.new_pluck_pool(PLUCK_POOL_SIZE)
+        pluck_rem: [0u32; 12]
+        chip_voices: Vec.filled(CHIP_POOL_SIZE, audio.ChipVoice.new())
+        chip_rem: [0u32; 12]
+        vocal_voices: build_vocal_pool()
+        vocal_rem: [0u32; 8]
+        drums: audio.HybridDrumRack.new()
+        drum_shaper: audio.TransientShaper.new()
+        ducker: audio.SidechainDucker.new(-4.5)
+        chorus: audio.EnsembleChorus.new(audio.EnsembleMode.Solina, p.chorus_mix)
+        tape_drift: audio.TapeDrift.new(p.drift * 0.35, p.drift * 0.25, seed ^ 0x7A9Eu64)
+        delay: dly
+        reverb: rev
+        saturator: audio.TapeSaturator.new()
+        mono_low: audio.MonoBassCrossover.new(120.0)
+        glue: audio.GlueCompressor.new(-11.0, 3.5, 1.2, 0.58)
+        sequencer: SequencerState.new(pat)
+        seq_gate_rem: 0
+        seq_active_midi: .None
+        scope_ring: audio.Ring.new(512)
+        meters: MeterSnapshot {}
+        frame_cursor: 0
+        voice_seed: seed
+    }
+}
+
+/// Constructs a `SynthEngine` initialized to the named preset (falls back to default if unknown).
+pub fn SynthEngine.with_preset(name: str, seed: u64 = 0x5075_6C73u64) -> SynthEngine {
+    let eng = SynthEngine.new(seed)
+    let _ = eng.load_preset(name)
+    eng
+}
+
+/// Clones the current `SynthParams`.
+pub fn SynthEngine.params(e: SynthEngine) -> SynthParams {
+    e.params.clone()
+}
+
+/// Applies cached `SynthParams` into all DSP engines and FX without reallocating voice pools.
+priv fn sync_dsp_from_params(mut e: SynthEngine) {
+    let ap = e.params.to_analog_patch()
+    e.analog_patch = ap.clone()
+    e.analog.set_patch(ap)
+    e.fm_patch = e.params.to_fm_patch()
+    e.reese_tone = e.params.to_reese_tone()
+    e.reese.set_tone(e.reese_tone)
+    e.reese.set_release(e.params.release_ms)
+
+    let chorus_mode = if e.params.osc_shape >= 0.5 && e.params.osc_shape < 1.5 {
+        audio.EnsembleMode.JunoII
+    } else {
+        audio.EnsembleMode.Solina
+    }
+    e.chorus.set_mode(chorus_mode)
+    e.chorus.set_params(clamp_finite(e.params.lfo_rate_hz * 0.35 + 0.35, 0.15, 4.0, 0.65), 1.0, e.params.chorus_mix)
+    e.tape_drift.set_params(e.params.drift * 0.35, e.params.drift * 0.25, e.params.drift * 0.30, 0.26)
+    e.delay.set_params(delay_ms_for_bpm(e.sequencer.pattern.bpm), e.params.delay_feedback)
+    let bright = param_to_normalized(.CutoffHz, e.params.cutoff_hz)
+    let damp = clamp_finite(0.82 - bright * 0.55, 0.15, 0.88, 0.48)
+    e.reverb.set_params(e.params.reverb_decay, 16.0, damp)
+}
+
+/// Replaces all synthesizer parameters and syncs every voice and effect processor.
+pub fn SynthEngine.set_params(mut e: SynthEngine, params: SynthParams) {
+    e.params = params.sanitized()
+    sync_dsp_from_params(mut e)
+}
+
+/// Sets one typed parameter in display units.
+pub fn SynthEngine.set_param(mut e: SynthEngine, id: ParamId, val: f32) {
+    e.params.set_value(id, val)
+    sync_dsp_from_params(mut e)
+}
+
+/// Sets one typed parameter from normalized `[0.0, 1.0]` knob travel.
+pub fn SynthEngine.set_param_normalized(mut e: SynthEngine, id: ParamId, norm: f32) {
+    e.params.set_normalized(id, norm)
+    sync_dsp_from_params(mut e)
+}
+
+/// Switches the active synthesis engine without losing non-engine parameters.
+pub fn SynthEngine.set_engine(mut e: SynthEngine, kind: EngineKind) {
+    e.params.engine = kind
+    sync_dsp_from_params(mut e)
+}
+
+/// Loads a curated preset by name; returns `false` if unknown.
+pub fn SynthEngine.load_preset(mut e: SynthEngine, name: str) -> bool {
+    let entry = preset_by_name(name) ?? return false
+    e.set_params(entry.params)
+    true
+}
+
+/// Loads a 16-step sequencer pattern and re-syncs tempo-locked ping-pong delay.
+pub fn SynthEngine.load_pattern(mut e: SynthEngine, pattern: SequencerPattern) {
+    e.sequencer.set_pattern(pattern)
+    e.delay.set_params(delay_ms_for_bpm(e.sequencer.pattern.bpm), e.params.delay_feedback)
+}
+
+/// Starts or stops the built-in 16-step groovebox sequencer.
+pub fn SynthEngine.set_playing(mut e: SynthEngine, playing: bool) {
+    if !playing {
+        if e.seq_active_midi is .Some(m) {
+            e.note_off(m)
+            e.seq_active_midi = .None
+            e.seq_gate_rem = 0
+        }
+    }
+    e.sequencer.set_playing(playing)
+    e.meters.playing = playing
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_voice_seed(mut e: SynthEngine) -> u64 {
+    e.voice_seed = e.voice_seed.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let x = e.voice_seed
+    let y = (x ^ (x >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    let z = (y ^ (y >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trigger_note_with_gate(mut e: SynthEngine, midi: f32, vel: f32, gate_frames: u64) {
+    if !std.f32.is_finite(midi) || !std.f32.is_finite(vel) || !(vel > 0.0) { return }
+    let m = clamp_finite(midi, 12.0, 120.0, 60.0)
+    let v = clamp_finite(vel, 0.02, 1.25, 0.80)
+    let hz = audio.midi_to_hz(m)
+    let seed = next_voice_seed(mut e)
+    let pan = clamp_finite(((m - 60.0) / 36.0) * 0.35, -0.55, 0.55, 0.0)
+    let dur = if gate_frames > 0 { gate_frames } else { 36000u64 }
+
+    match e.params.engine {
+        .Analog => e.analog.note_on_midi(m, v)
+        .Fm => {
+            let idx = audio.pick_fm_voice(e.fm_voices.view_of())
+            e.fm_voices[idx].trigger_custom(e.fm_patch, hz, v, pan)
+            e.fm_notes[idx] = m
+        }
+        .Reese => {
+            e.reese.set_tone(e.reese_tone)
+            e.reese.trigger(hz, v, dur, e.params.glide_ms, e.params.attack_ms, e.params.release_ms, 0.0)
+            e.reese_note = m
+        }
+        .Pluck => {
+            let idx = audio.pick_pluck_voice(e.pluck_voices.view_of())
+            let bright = param_to_normalized(.CutoffHz, e.params.cutoff_hz)
+            let damping = clamp_finite(1.0 - param_to_normalized(.DecayMs, e.params.decay_ms) * 0.85, 0.08, 0.90, 0.25)
+            let pick_pos = clamp_finite(0.12 + e.params.resonance * 0.34, 0.08, 0.48, 0.24)
+            e.pluck_voices[idx].trigger(hz, v, pan, damping, pick_pos, bright, e.params.reverb_mix, seed)
+            e.pluck_rem[idx] = (audio.SR_F32 * 2.5).to_u32()
+        }
+        .Chiptune => {
+            let idx = audio.pick_chip_voice(e.chip_voices.view_of())
+            let wave = e.params.audio_chip_wave()
+            let duty = if e.params.sub_level > 0.5 { audio.ChipDuty.Duty50 } else { audio.ChipDuty.Duty25 }
+            let arp_hz: f32 = if e.params.unison >= 3.0 { 45.0 } else { 0.0 }
+            e.chip_voices[idx].trigger(
+                wave, duty, hz, dur, v, pan,
+                arp_hz, 7.0, 12.0,
+                e.params.attack_ms, e.params.decay_ms, e.params.sustain, e.params.release_ms,
+                0.0, 0.0, e.params.reverb_mix, seed,
+            )
+            e.chip_rem[idx] = dur.to_u32() + (e.params.release_ms * 48.0).to_u32() + 512u32
+        }
+        .Choir => {
+            let idx = audio.pick_vocal_voice(e.vocal_voices.view_of())
+            let (va, vb): (audio.Vowel, audio.Vowel) = match std.f32.floor(e.params.osc_shape + 0.5).to_i32() {
+                1 => (.E, .I)
+                2 => (.O, .U)
+                3 => (.I, .A)
+                _ => (.A, .O)
+            }
+            let bright = param_to_normalized(.CutoffHz, e.params.cutoff_hz)
+            e.vocal_voices[idx].trigger(
+                hz, dur, v, pan, va, vb, 1.0,
+                e.params.attack_ms, e.params.release_ms,
+                clamp_finite(0.10 + e.params.noise * 1.4, 0.04, 0.75, 0.14),
+                bright,
+                clamp_finite(e.params.lfo_depth * 32.0, 0.0, 45.0, 10.0),
+                clamp_finite(e.params.lfo_rate_hz, 1.0, 9.0, 5.2),
+                clamp_finite(e.params.detune * 0.5, 0.0, 20.0, 6.0),
+                0.0, 0.0, e.params.reverb_mix, seed,
+            )
+            e.vocal_rem[idx] = dur.to_u32() + (e.params.release_ms * 48.0).to_u32() + 512u32
+        }
+    }
+}
+
+/// Triggers a live note on the currently selected synthesis engine.
+pub fn SynthEngine.note_on(mut e: SynthEngine, midi: f32, vel: f32) {
+    trigger_note_with_gate(mut e, midi, vel, 0)
+}
+
+/// Releases any active note matching `midi`.
+pub fn SynthEngine.note_off(mut e: SynthEngine, midi: f32) {
+    if !std.f32.is_finite(midi) { return }
+    e.analog.note_off_midi(midi)
+    for i in 0..FM_POOL_SIZE {
+        if e.fm_voices[i].is_active() && (e.fm_notes[i] - midi).abs() <= 0.25 {
+            e.fm_voices[i].release()
+        }
+    }
+    if e.reese.is_active() && (e.reese_note - midi).abs() <= 0.25 {
+        e.reese.release()
+    }
+}
+
+/// Triggers one studio drum pad (`Kick`, `Rim`, `Clap`, or `Hat`) directly.
+pub fn SynthEngine.trigger_drum(mut e: SynthEngine, lane: DrumLane, vel: f32, open_hat: bool = false) {
+    let empty_clips: [audio.Buffer; 0] = []
+    let empty_onsets: [u64; 0] = []
+    let seed = next_voice_seed(mut e)
+    let role = match lane {
+        .Kick => audio.PadRole.Kick
+        .Rim => audio.PadRole.Rim
+        .Clap => audio.PadRole.Clap
+        .Hat => if open_hat { audio.PadRole.OpenHat } else { audio.PadRole.ClosedHat }
+    }
+    let v = clamp_finite(vel, 0.02, 1.25, 0.85)
+    e.drums.trigger(role, empty_clips, empty_onsets, v, 0.0, .None, 0.74, 0.76, 0.58, e.params.reverb_mix, seed)
+    if lane is .Kick {
+        e.ducker.trigger_kick(clamp_finite(v, 0.0, 1.0, 0.85))
+    }
+}
+
+/// Releases all gated notes cleanly along their envelopes.
+pub fn SynthEngine.all_notes_off(mut e: SynthEngine) {
+    e.analog.all_notes_off()
+    for i in 0..FM_POOL_SIZE {
+        if e.fm_voices[i].is_active() { e.fm_voices[i].release() }
+    }
+    e.reese.release()
+    e.seq_active_midi = .None
+    e.seq_gate_rem = 0
+}
+
+/// Immediately silences all voices, FX tails, meters, and playhead counters.
+pub fn SynthEngine.reset(mut e: SynthEngine) {
+    e.analog.reset()
+    for i in 0..FM_POOL_SIZE { e.fm_voices[i] = audio.FmVoice.new(); e.fm_notes[i] = 0.0 }
+    e.reese = audio.ReeseBass.new()
+    e.reese.set_tone(e.reese_tone)
+    e.reese.set_release(e.params.release_ms)
+    e.reese_note = 0.0
+    for i in 0..PLUCK_POOL_SIZE { e.pluck_voices[i].reset(); e.pluck_rem[i] = 0u32 }
+    for i in 0..CHIP_POOL_SIZE { e.chip_voices[i].reset(); e.chip_rem[i] = 0u32 }
+    for i in 0..VOCAL_POOL_SIZE { e.vocal_voices[i].reset(); e.vocal_rem[i] = 0u32 }
+    e.drums.reset()
+    e.drum_shaper = audio.TransientShaper.new()
+    e.ducker = audio.SidechainDucker.new(-4.5)
+    e.chorus.reset()
+    e.tape_drift.reset()
+    e.delay.reset()
+    e.reverb.reset()
+    e.saturator = audio.TapeSaturator.new()
+    e.mono_low.reset_state()
+    e.glue = audio.GlueCompressor.new(-11.0, 3.5, 1.2, 0.58)
+    e.sequencer.reset_playhead()
+    e.seq_gate_rem = 0
+    e.seq_active_midi = .None
+    e.scope_ring.clear()
+    e.meters = MeterSnapshot {}
+    e.frame_cursor = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_active_voices(e: SynthEngine) -> u64 {
+    let n = e.analog.active_voices()
+    for i in 0..FM_POOL_SIZE {
+        if e.fm_voices[i].is_active() { n += 1 }
+    }
+    if e.reese.is_active() { n += 1 }
+    for i in 0..PLUCK_POOL_SIZE {
+        if e.pluck_rem[i] > 0u32 { n += 1 }
+    }
+    for i in 0..CHIP_POOL_SIZE {
+        if e.chip_rem[i] > 0u32 { n += 1 }
+    }
+    for i in 0..VOCAL_POOL_SIZE {
+        if e.vocal_rem[i] > 0u32 { n += 1 }
+    }
+    n
+}
+
+/// Number of currently sounding melodic voices across all synth engines.
+pub fn SynthEngine.active_voices(e: SynthEngine) -> u64 {
+    count_active_voices(e)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    let ceil: f32 = 0.94
+    let u = x / ceil
+    let shaped = if u > 4.5 {
+        1.0
+    } else if u < -4.5 {
+        -1.0
+    } else {
+        let u2 = u * u
+        u * (27.0 + u2) / (27.0 + 9.0 * u2)
+    }
+    shaped * ceil
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meter_from_ms(ms: f32) -> f32 {
+    if !(ms > 1.0e-12) || !std.f32.is_finite(ms) { return 0.0 }
+    let db = 4.3429448 * std.f32.ln(ms)
+    clamp_finite((db + 54.0) / 50.0, 0.0, 1.0, 0.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decay_meter(cur: f32, prev: f32) -> f32 {
+    let held = prev * 0.90
+    if cur > held { cur } else { held }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dispatch_step_trigger(mut e: SynthEngine, trig: StepTrigger) {
+    let empty_clips: [audio.Buffer; 0] = []
+    let empty_onsets: [u64; 0] = []
+    let rm = e.params.reverb_mix
+    if trig.kick_vel > 0.0 {
+        e.drums.trigger(.Kick, empty_clips, empty_onsets, trig.kick_vel, 0.0, .None, 0.76, 0.80, 0.56, rm * 0.25, trig.seed)
+        e.ducker.trigger_kick(clamp_finite(trig.kick_vel, 0.0, 1.0, 0.85))
+    }
+    if trig.rim_vel > 0.0 {
+        e.drums.trigger(.Rim, empty_clips, empty_onsets, trig.rim_vel, 0.0, .None, 0.72, 0.74, 0.62, rm * 0.55, trig.seed ^ 0x1111u64)
+    }
+    if trig.clap_vel > 0.0 {
+        e.drums.trigger(.Clap, empty_clips, empty_onsets, trig.clap_vel, 0.0, .None, 0.68, 0.72, 0.60, rm * 0.65, trig.seed ^ 0x2222u64)
+    }
+    if trig.hat_vel > 0.0 {
+        let role = if trig.hat_open { audio.PadRole.OpenHat } else { audio.PadRole.ClosedHat }
+        e.drums.trigger(role, empty_clips, empty_onsets, trig.hat_vel, 0.0, .None, 0.78, 0.70, 0.64, rm * 0.35, trig.seed ^ 0x3333u64)
+    }
+    if trig.synth_on {
+        if e.seq_active_midi is .Some(prev_m) {
+            e.note_off(prev_m)
+        }
+        trigger_note_with_gate(mut e, trig.synth_midi, trig.synth_vel, trig.synth_gate_frames)
+        e.seq_active_midi = .Some(trig.synth_midi)
+        e.seq_gate_rem = trig.synth_gate_frames
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_block_zero_alloc(mut e: SynthEngine, mut out_lr: [f32], frames: u64) {
+    let cap = out_lr.len() / 2
+    let n = if frames < cap { frames } else { cap }
+    if n == 0 { return }
+
+    let empty_clips: [audio.Buffer; 0] = []
+    let scope_tmp: [f32; 64] = [0.0; 64]
+    let scope_fill: u64 = 0
+
+    let sq_l: f32 = 0.0
+    let sq_r: f32 = 0.0
+    let pk_l: f32 = 0.0
+    let pk_r: f32 = 0.0
+    let sq_an: f32 = 0.0
+    let sq_fm: f32 = 0.0
+    let sq_dr: f32 = 0.0
+    let sq_bs: f32 = 0.0
+    let sq_fx: f32 = 0.0
+    let sq_ms: f32 = 0.0
+
+    for i in 0..n {
+        let cur_f = e.frame_cursor
+        e.frame_cursor += 1
+        let inject_denorm = (cur_f & 63) == 0
+
+        if inject_denorm {
+            e.reese.update_quantum()
+            e.mono_low.flush_denorm()
+            // Zipper-free 750 Hz parameter smoothing for live knob drags and MCP sweeps.
+            let c: f32 = 0.08
+            e.smooth.chorus_mix += c * (e.params.chorus_mix - e.smooth.chorus_mix)
+            e.smooth.delay_mix += c * (e.params.delay_mix - e.smooth.delay_mix)
+            e.smooth.reverb_mix += c * (e.params.reverb_mix - e.smooth.reverb_mix)
+            e.smooth.warmth += c * (e.params.warmth - e.smooth.warmth)
+            e.smooth.master_gain += c * (e.params.master_gain - e.smooth.master_gain)
+            e.smooth.drift += c * (e.params.drift - e.smooth.drift)
+        }
+
+        // 1. Sequencer clock and note auto-gate.
+        if e.seq_gate_rem > 0 {
+            e.seq_gate_rem -= 1
+            if e.seq_gate_rem == 0 {
+                if e.seq_active_midi is .Some(m) {
+                    e.note_off(m)
+                    e.seq_active_midi = .None
+                }
+            }
+        }
+        if e.sequencer.advance_frame() is .Some(trig) {
+            dispatch_step_trigger(mut e, trig)
+        }
+
+        // 2. Melodic synth pools.
+        let (an_l, an_r) = e.analog.step_stereo()
+
+        let fm_l: f32 = 0.0
+        let fm_r: f32 = 0.0
+        for fi in 0..FM_POOL_SIZE {
+            if e.fm_voices[fi].is_active() {
+                let (vl, vr) = e.fm_voices[fi].step()
+                fm_l += vl
+                fm_r += vr
+            }
+        }
+        for pi in 0..PLUCK_POOL_SIZE {
+            if e.pluck_rem[pi] > 0u32 {
+                e.pluck_rem[pi] -= 1u32
+                let (pl, pr) = e.pluck_voices[pi].step()
+                fm_l += pl * 0.78
+                fm_r += pr * 0.78
+            }
+        }
+        for ci in 0..CHIP_POOL_SIZE {
+            if e.chip_rem[ci] > 0u32 {
+                e.chip_rem[ci] -= 1u32
+                let (cl, cr) = e.chip_voices[ci].step()
+                an_l += cl * 0.72
+                an_r += cr * 0.72
+            }
+        }
+        for vi in 0..VOCAL_POOL_SIZE {
+            if e.vocal_rem[vi] > 0u32 {
+                e.vocal_rem[vi] -= 1u32
+                let (vl, vr) = e.vocal_voices[vi].step()
+                an_l += vl * 0.85
+                an_r += vr * 0.85
+            }
+        }
+
+        let (bs_l, bs_r) = e.reese.step()
+        bs_l = bs_l * 0.82
+        bs_r = bs_r * 0.82
+
+        // 3. Hybrid drum rack + transient shaper.
+        let (dr_l0, dr_r0, dr_rev_l, dr_rev_r, dr_dly_l, dr_dly_r) = e.drums.step(empty_clips, inject_denorm)
+        let (dr_l, dr_r) = e.drum_shaper.step(dr_l0, dr_r0, 0.72, 0.65)
+        dr_l = dr_l * 0.72
+        dr_r = dr_r * 0.72
+
+        // 4. Modulation FX (ensemble chorus + subtle tape drift) on melodic bus, then sidechain duck.
+        let mel_l0 = an_l + fm_l
+        let mel_r0 = an_r + fm_r
+        let (ch_l, ch_r) = e.chorus.step(mel_l0, mel_r0)
+        let (td_l, td_r) = if e.smooth.drift > 0.02 { e.tape_drift.step(ch_l, ch_r) } else { (ch_l, ch_r) }
+        let (duck_l, duck_r) = e.ducker.step(td_l + bs_l, td_r + bs_r)
+
+        // 5. Spatial sends: Ping-Pong Delay + 8-line Householder FDN Reverb.
+        let dly_send = e.smooth.delay_mix
+        let rev_send = e.smooth.reverb_mix
+        let (ech_l, ech_r) = e.delay.step(td_l * dly_send + dr_dly_l, td_r * dly_send + dr_dly_r)
+        let (fdn_l, fdn_r) = e.reverb.step(
+            td_l * rev_send + ech_l * 0.20 + dr_rev_l,
+            td_r * rev_send + ech_r * 0.20 + dr_rev_r,
+            inject_denorm,
+        )
+        let fx_l = ech_l * 0.45 + fdn_l * 0.52
+        let fx_r = ech_r * 0.45 + fdn_r * 0.52
+
+        // 6. Master bus: Tape warmth -> Mono-Bass 120 Hz crossover -> SSL Glue -> Gain -> Soft ceiling.
+        let bus_l = duck_l + dr_l + fx_l
+        let bus_r = duck_r + dr_r + fx_r
+        let (sat_l, sat_r) = e.saturator.step(bus_l, bus_r, e.smooth.warmth * 0.35, e.smooth.warmth)
+        let (mo_l, mo_r) = e.mono_low.step(sat_l, sat_r)
+        let (gl_l, gl_r) = e.glue.step(mo_l, mo_r)
+
+        let mg = e.smooth.master_gain
+        let out_l = soft_limit(gl_l * mg)
+        let out_r = soft_limit(gl_r * mg)
+
+        let idx = i * 2
+        out_lr[idx] = out_l
+        out_lr[idx + 1] = out_r
+
+        // 7. Accumulate scope + stem energy telemetry.
+        scope_tmp[scope_fill] = 0.5 * (out_l + out_r)
+        scope_fill += 1
+        if scope_fill == 64 {
+            e.scope_ring.push_overwrite(scope_tmp)
+            scope_fill = 0
+        }
+
+        let al = out_l.abs()
+        let ar = out_r.abs()
+        if al > pk_l { pk_l = al }
+        if ar > pk_r { pk_r = ar }
+        sq_l += out_l * out_l
+        sq_r += out_r * out_r
+        sq_an += 0.5 * (an_l * an_l + an_r * an_r)
+        sq_fm += 0.5 * (fm_l * fm_l + fm_r * fm_r)
+        sq_dr += 0.5 * (dr_l * dr_l + dr_r * dr_r)
+        sq_bs += 0.5 * (bs_l * bs_l + bs_r * bs_r)
+        sq_fx += 0.5 * (fx_l * fx_l + fx_r * fx_r)
+        sq_ms += 0.5 * (out_l * out_l + out_r * out_r)
+    }
+
+    if scope_fill > 0 {
+        e.scope_ring.push_overwrite(scope_tmp[0..scope_fill])
+    }
+
+    let inv = 1.0 / n.to_f32()
+    let prev = e.meters
+    e.meters = MeterSnapshot {
+        peak_l: decay_meter(pk_l, prev.peak_l)
+        peak_r: decay_meter(pk_r, prev.peak_r)
+        rms_l: std.f32.sqrt(sq_l * inv)
+        rms_r: std.f32.sqrt(sq_r * inv)
+        stem_analog: decay_meter(meter_from_ms(sq_an * inv), prev.stem_analog)
+        stem_fm: decay_meter(meter_from_ms(sq_fm * inv), prev.stem_fm)
+        stem_drums: decay_meter(meter_from_ms(sq_dr * inv), prev.stem_drums)
+        stem_bass: decay_meter(meter_from_ms(sq_bs * inv), prev.stem_bass)
+        stem_fx: decay_meter(meter_from_ms(sq_fx * inv), prev.stem_fx)
+        stem_master: decay_meter(meter_from_ms(sq_ms * inv), prev.stem_master)
+        active_voices: count_active_voices(e).to_u32()
+        current_step: e.sequencer.current_step.to_u32()
+        playing: e.sequencer.playing
+    }
+}
+
+/// Renders `frames` interleaved stereo 48 kHz samples into `out_lr` with zero heap allocations.
+pub fn SynthEngine.render_block(mut e: SynthEngine, mut out_lr: [f32], frames: u64) {
+    render_block_zero_alloc(mut e, mut out_lr, frames)
+}
+
+/// Renders `frames` stereo frames into an owned `audio.Buffer` (for offline bounce and audio QA).
+pub fn SynthEngine.render_to_buffer(mut e: SynthEngine, frames: u64) -> audio.Buffer {
+    let buf = audio.Buffer.silent(audio.SR, frames)
+    let block: [f32; 512] = [0.0; 512]
+    let pos: u64 = 0
+    while pos < frames {
+        let rem = frames - pos
+        let take = if rem > 256 { 256 } else { rem }
+        render_block_zero_alloc(mut e, mut block, take)
+        for k in 0..(take * 2) {
+            buf.samples[pos * 2 + k] = block[k]
+        }
+        pos += take
+    }
+    buf
+}
+
+/// Returns the latest smoothed level and transport meters.
+pub fn SynthEngine.meters(e: SynthEngine) -> MeterSnapshot {
+    e.meters
+}
+
+/// Copies up to `SCOPE_LEN` newest mono oscilloscope samples into `out` with zero allocations.
+pub fn SynthEngine.copy_scope_into(e: SynthEngine, mut out: [f32]) -> u64 {
+    e.scope_ring.snapshot_tail(SCOPE_LEN, mut out)
+}
+
+/// Captures an owned 256-sample oscilloscope + meter snapshot for UI or JSON inspection.
+pub fn SynthEngine.scope_snapshot(e: SynthEngine) -> ScopeSnapshot {
+    let samples: Vec<f32> = Vec.filled(SCOPE_LEN, 0.0)
+    let s = samples.view_of_mut()
+    let _ = e.scope_ring.snapshot_tail(SCOPE_LEN, mut s)
+    ScopeSnapshot { samples, meters: e.meters }
+}

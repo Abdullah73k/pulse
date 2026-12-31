@@ -1,0 +1,602 @@
+/// Typed synthesizer parameter model, normalized knob curves, CLI/MCP key lookup,
+/// JSON serialization, and patch bridges into `pkg/audio`.
+namespace pulse
+
+pub const ENGINE_COUNT: u64 = 6
+pub const PARAM_COUNT: u64 = 24
+
+/// Selectable synthesis engine driving the live melodic voice rack.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EngineKind {
+    Analog
+    Fm
+    Reese
+    Pluck
+    Chiptune
+    Choir
+}
+
+/// Canonical lowercase name used by CLI, MCP, and codegen.
+pub fn EngineKind.name(k: EngineKind) -> str {
+    match k {
+        .Analog => "analog"
+        .Fm => "fm"
+        .Reese => "reese"
+        .Pluck => "pluck"
+        .Chiptune => "chiptune"
+        .Choir => "choir"
+    }
+}
+
+/// Display title for UI badges and preset headers.
+pub fn EngineKind.label(k: EngineKind) -> str {
+    match k {
+        .Analog => "Analog Poly"
+        .Fm => "4-Op FM"
+        .Reese => "Reese Bass"
+        .Pluck => "Karplus Pluck"
+        .Chiptune => "8-Bit Chip"
+        .Choir => "SATB Choir"
+    }
+}
+
+/// Parses an engine name case-insensitively (accepting common shorthands).
+pub fn EngineKind.from_name(raw: str) -> Option<EngineKind> {
+    let key = normalize_key(raw)
+    if key == "analog" || key == "va" || key == "poly" { return .Some(.Analog) }
+    if key == "fm" || key == "operator" { return .Some(.Fm) }
+    if key == "reese" || key == "bass" { return .Some(.Reese) }
+    if key == "pluck" || key == "string" || key == "karplus" { return .Some(.Pluck) }
+    if key == "chiptune" || key == "chip" || key == "nes" { return .Some(.Chiptune) }
+    if key == "choir" || key == "vocal" || key == "formant" { return .Some(.Choir) }
+    .None
+}
+
+pub fn EngineKind.index(k: EngineKind) -> u64 {
+    match k {
+        .Analog => 0
+        .Fm => 1
+        .Reese => 2
+        .Pluck => 3
+        .Chiptune => 4
+        .Choir => 5
+    }
+}
+
+pub fn EngineKind.from_index(idx: u64) -> EngineKind {
+    match idx % ENGINE_COUNT {
+        0 => .Analog
+        1 => .Fm
+        2 => .Reese
+        3 => .Pluck
+        4 => .Chiptune
+        _ => .Choir
+    }
+}
+
+/// Logical console section grouping related knobs in the Liquid Glass UI.
+@derive(Copy, Eq, Show)
+pub enum ParamSection {
+    Oscillator
+    Filter
+    Envelope
+    Modulation
+    Space
+    Master
+}
+
+pub fn ParamSection.label(sec: ParamSection) -> str {
+    match sec {
+        .Oscillator => "OSCILLATOR"
+        .Filter => "FILTER"
+        .Envelope => "ENVELOPE"
+        .Modulation => "MODULATION"
+        .Space => "SPACE & FX"
+        .Master => "MASTER"
+    }
+}
+
+/// Every continuously automatable synthesizer control.
+@derive(Copy, Eq, Show)
+pub enum ParamId {
+    OscShape
+    Detune
+    SubLevel
+    Unison
+    Noise
+    GlideMs
+    CutoffHz
+    Resonance
+    Drive
+    FilterEnv
+    AttackMs
+    DecayMs
+    Sustain
+    ReleaseMs
+    LfoRateHz
+    LfoDepth
+    Drift
+    ChorusMix
+    DelayMix
+    DelayFeedback
+    ReverbMix
+    ReverbDecay
+    Warmth
+    MasterGain
+}
+
+/// Static metadata describing a single knob's range, curve, and labels.
+@derive(Eq, Show)
+pub struct ParamSpec {
+    pub id: ParamId
+    pub key: str
+    pub label: str
+    pub unit: str
+    pub section: ParamSection
+    pub min_val: f32
+    pub max_val: f32
+    pub default_val: f32
+    pub log_scale: bool
+}
+
+/// Complete serializable state of the Pulse synthesizer voice and FX rack.
+@derive(Eq, Show, std.Json)
+pub struct SynthParams {
+    pub engine: EngineKind = EngineKind.Analog
+    pub preset_name: str = "Crimson Moon"
+    /// 0 = Saw, 1 = Pulse, 2 = Tri, 3 = Sine (maps across engines).
+    pub osc_shape: f32 = 0.0
+    /// Oscillator detune spread in cents (`0..50`).
+    pub detune: f32 = 8.0
+    /// Sub-oscillator level (`0..1`).
+    pub sub_level: f32 = 0.38
+    /// Unison voice stack count (`1..8`).
+    pub unison: f32 = 2.0
+    /// Pink/white noise blend level (`0..0.5`).
+    pub noise: f32 = 0.02
+    /// Portamento glide time in milliseconds (`0..500`).
+    pub glide_ms: f32 = 12.0
+    /// Low-pass filter base cutoff in Hz (`40..16000`).
+    pub cutoff_hz: f32 = 1400.0
+    /// Filter resonance (`0..0.95`).
+    pub resonance: f32 = 0.28
+    /// Pre-filter ladder drive (`0.5..4.0`).
+    pub drive: f32 = 1.45
+    /// Filter envelope depth in octaves (`-4..6`).
+    pub filter_env: f32 = 2.2
+    /// Amplitude/filter attack in milliseconds (`1..2000`).
+    pub attack_ms: f32 = 12.0
+    /// Amplitude/filter decay in milliseconds (`10..4000`).
+    pub decay_ms: f32 = 280.0
+    /// Amplitude sustain level (`0..1`).
+    pub sustain: f32 = 0.72
+    /// Amplitude/filter release in milliseconds (`10..4000`).
+    pub release_ms: f32 = 320.0
+    /// LFO rate in Hz (`0.05..20`).
+    pub lfo_rate_hz: f32 = 2.4
+    /// LFO modulation depth (`0..1`).
+    pub lfo_depth: f32 = 0.22
+    /// Analog pitch/cutoff drift and tape weave (`0..1`).
+    pub drift: f32 = 0.32
+    /// 3-phase ensemble chorus mix (`0..1`).
+    pub chorus_mix: f32 = 0.32
+    /// Stereo ping-pong delay send level (`0..0.85`).
+    pub delay_mix: f32 = 0.22
+    /// Ping-pong delay feedback (`0..0.80`).
+    pub delay_feedback: f32 = 0.34
+    /// 8-line Householder FDN reverb send (`0..0.90`).
+    pub reverb_mix: f32 = 0.30
+    /// Reverb decay T60 in seconds (`0.3..10.0`).
+    pub reverb_decay: f32 = 2.2
+    /// 2x oversampled tape warmth and harmonic saturation (`0..1`).
+    pub warmth: f32 = 0.35
+    /// Master output level (`0..1.2`).
+    pub master_gain: f32 = 0.82
+}
+
+pub fn SynthParams.default() -> SynthParams {
+    SynthParams {}
+}
+
+/// Ordered table of all 24 parameter identifiers.
+pub fn all_param_ids() -> [ParamId; 24] {
+    [
+        .OscShape, .Detune, .SubLevel, .Unison, .Noise, .GlideMs,
+        .CutoffHz, .Resonance, .Drive, .FilterEnv,
+        .AttackMs, .DecayMs, .Sustain, .ReleaseMs,
+        .LfoRateHz, .LfoDepth, .Drift,
+        .ChorusMix, .DelayMix, .DelayFeedback, .ReverbMix, .ReverbDecay,
+        .Warmth, .MasterGain,
+    ]
+}
+
+/// Returns the static metadata specification for `id`.
+pub fn param_spec(id: ParamId) -> ParamSpec {
+    match id {
+        .OscShape => ParamSpec { id, key: "osc_shape", label: "SHAPE", unit: "", section: .Oscillator, min_val: 0.0, max_val: 3.0, default_val: 0.0, log_scale: false }
+        .Detune => ParamSpec { id, key: "detune", label: "DETUNE", unit: "ct", section: .Oscillator, min_val: 0.0, max_val: 50.0, default_val: 8.0, log_scale: false }
+        .SubLevel => ParamSpec { id, key: "sub_level", label: "SUB", unit: "%", section: .Oscillator, min_val: 0.0, max_val: 1.0, default_val: 0.38, log_scale: false }
+        .Unison => ParamSpec { id, key: "unison", label: "UNISON", unit: "v", section: .Oscillator, min_val: 1.0, max_val: 8.0, default_val: 2.0, log_scale: false }
+        .Noise => ParamSpec { id, key: "noise", label: "NOISE", unit: "%", section: .Oscillator, min_val: 0.0, max_val: 0.5, default_val: 0.02, log_scale: false }
+        .GlideMs => ParamSpec { id, key: "glide_ms", label: "GLIDE", unit: "ms", section: .Oscillator, min_val: 0.0, max_val: 500.0, default_val: 12.0, log_scale: false }
+        .CutoffHz => ParamSpec { id, key: "cutoff_hz", label: "CUTOFF", unit: "Hz", section: .Filter, min_val: 40.0, max_val: 16000.0, default_val: 1400.0, log_scale: true }
+        .Resonance => ParamSpec { id, key: "resonance", label: "RESO", unit: "%", section: .Filter, min_val: 0.0, max_val: 0.95, default_val: 0.28, log_scale: false }
+        .Drive => ParamSpec { id, key: "drive", label: "DRIVE", unit: "x", section: .Filter, min_val: 0.5, max_val: 4.0, default_val: 1.45, log_scale: false }
+        .FilterEnv => ParamSpec { id, key: "filter_env", label: "ENV AMT", unit: "oct", section: .Filter, min_val: -4.0, max_val: 6.0, default_val: 2.2, log_scale: false }
+        .AttackMs => ParamSpec { id, key: "attack_ms", label: "ATTACK", unit: "ms", section: .Envelope, min_val: 1.0, max_val: 2000.0, default_val: 12.0, log_scale: true }
+        .DecayMs => ParamSpec { id, key: "decay_ms", label: "DECAY", unit: "ms", section: .Envelope, min_val: 10.0, max_val: 4000.0, default_val: 280.0, log_scale: true }
+        .Sustain => ParamSpec { id, key: "sustain", label: "SUSTAIN", unit: "%", section: .Envelope, min_val: 0.0, max_val: 1.0, default_val: 0.72, log_scale: false }
+        .ReleaseMs => ParamSpec { id, key: "release_ms", label: "RELEASE", unit: "ms", section: .Envelope, min_val: 10.0, max_val: 4000.0, default_val: 320.0, log_scale: true }
+        .LfoRateHz => ParamSpec { id, key: "lfo_rate_hz", label: "LFO HZ", unit: "Hz", section: .Modulation, min_val: 0.05, max_val: 20.0, default_val: 2.4, log_scale: true }
+        .LfoDepth => ParamSpec { id, key: "lfo_depth", label: "LFO AMT", unit: "%", section: .Modulation, min_val: 0.0, max_val: 1.0, default_val: 0.22, log_scale: false }
+        .Drift => ParamSpec { id, key: "drift", label: "DRIFT", unit: "%", section: .Modulation, min_val: 0.0, max_val: 1.0, default_val: 0.32, log_scale: false }
+        .ChorusMix => ParamSpec { id, key: "chorus_mix", label: "CHORUS", unit: "%", section: .Space, min_val: 0.0, max_val: 1.0, default_val: 0.32, log_scale: false }
+        .DelayMix => ParamSpec { id, key: "delay_mix", label: "DELAY", unit: "%", section: .Space, min_val: 0.0, max_val: 0.85, default_val: 0.22, log_scale: false }
+        .DelayFeedback => ParamSpec { id, key: "delay_feedback", label: "FEEDBACK", unit: "%", section: .Space, min_val: 0.0, max_val: 0.80, default_val: 0.34, log_scale: false }
+        .ReverbMix => ParamSpec { id, key: "reverb_mix", label: "REVERB", unit: "%", section: .Space, min_val: 0.0, max_val: 0.90, default_val: 0.30, log_scale: false }
+        .ReverbDecay => ParamSpec { id, key: "reverb_decay", label: "DECAY S", unit: "s", section: .Space, min_val: 0.3, max_val: 10.0, default_val: 2.2, log_scale: true }
+        .Warmth => ParamSpec { id, key: "warmth", label: "WARMTH", unit: "%", section: .Master, min_val: 0.0, max_val: 1.0, default_val: 0.35, log_scale: false }
+        .MasterGain => ParamSpec { id, key: "master_gain", label: "MASTER", unit: "%", section: .Master, min_val: 0.0, max_val: 1.2, default_val: 0.82, log_scale: false }
+    }
+}
+
+priv fn normalize_key(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if b == '-' || b == ' ' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Resolves a CLI/MCP parameter name or common alias into a typed `ParamId`.
+pub fn param_from_key(raw: str) -> Option<ParamId> {
+    let k = normalize_key(raw)
+    if k == "osc_shape" || k == "shape" || k == "wave" { return .Some(.OscShape) }
+    if k == "detune" || k == "osc_detune" { return .Some(.Detune) }
+    if k == "sub_level" || k == "sub" { return .Some(.SubLevel) }
+    if k == "unison" || k == "voices" { return .Some(.Unison) }
+    if k == "noise" || k == "noise_level" { return .Some(.Noise) }
+    if k == "glide_ms" || k == "glide" || k == "portamento" { return .Some(.GlideMs) }
+    if k == "cutoff_hz" || k == "cutoff" || k == "filter_cutoff" { return .Some(.CutoffHz) }
+    if k == "resonance" || k == "res" || k == "reso" { return .Some(.Resonance) }
+    if k == "drive" || k == "filter_drive" { return .Some(.Drive) }
+    if k == "filter_env" || k == "env_amt" { return .Some(.FilterEnv) }
+    if k == "attack_ms" || k == "attack" { return .Some(.AttackMs) }
+    if k == "decay_ms" || k == "decay" { return .Some(.DecayMs) }
+    if k == "sustain" { return .Some(.Sustain) }
+    if k == "release_ms" || k == "release" { return .Some(.ReleaseMs) }
+    if k == "lfo_rate_hz" || k == "lfo_rate" || k == "lfo_hz" { return .Some(.LfoRateHz) }
+    if k == "lfo_depth" || k == "lfo_amt" || k == "lfo" { return .Some(.LfoDepth) }
+    if k == "drift" || k == "analog_drift" { return .Some(.Drift) }
+    if k == "chorus_mix" || k == "chorus" { return .Some(.ChorusMix) }
+    if k == "delay_mix" || k == "delay" { return .Some(.DelayMix) }
+    if k == "delay_feedback" || k == "feedback" { return .Some(.DelayFeedback) }
+    if k == "reverb_mix" || k == "reverb" || k == "space" { return .Some(.ReverbMix) }
+    if k == "reverb_decay" || k == "reverb_t60" || k == "t60" { return .Some(.ReverbDecay) }
+    if k == "warmth" || k == "warm" || k == "tape" { return .Some(.Warmth) }
+    if k == "master_gain" || k == "master" || k == "volume" || k == "gain" { return .Some(.MasterGain) }
+    .None
+}
+
+priv fn clamp_finite(val: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(val) { return fallback }
+    if val < lo { lo } else if val > hi { hi } else { val }
+}
+
+/// Converts a display-unit value into normalized `[0.0, 1.0]` knob travel.
+pub fn param_to_normalized(id: ParamId, val: f32) -> f32 {
+    let sp = param_spec(id)
+    let v = clamp_finite(val, sp.min_val, sp.max_val, sp.default_val)
+    if sp.log_scale && sp.min_val > 0.0 && sp.max_val > sp.min_val {
+        let ratio = sp.max_val / sp.min_val
+        let norm = std.f32.ln(v / sp.min_val) / std.f32.ln(ratio)
+        return clamp_finite(norm, 0.0, 1.0, 0.5)
+    }
+    let span = sp.max_val - sp.min_val
+    if span <= 1.0e-7 { return 0.0 }
+    clamp_finite((v - sp.min_val) / span, 0.0, 1.0, 0.0)
+}
+
+/// Converts normalized `[0.0, 1.0]` knob travel into a display-unit value.
+pub fn param_from_normalized(id: ParamId, norm: f32) -> f32 {
+    let sp = param_spec(id)
+    let u = clamp_finite(norm, 0.0, 1.0, 0.0)
+    if sp.log_scale && sp.min_val > 0.0 && sp.max_val > sp.min_val {
+        let ratio = sp.max_val / sp.min_val
+        return clamp_finite(sp.min_val * std.f32.exp(u * std.f32.ln(ratio)), sp.min_val, sp.max_val, sp.default_val)
+    }
+    clamp_finite(sp.min_val + u * (sp.max_val - sp.min_val), sp.min_val, sp.max_val, sp.default_val)
+}
+
+/// Reads the display-unit value of `id` from `p`.
+pub fn SynthParams.value(p: SynthParams, id: ParamId) -> f32 {
+    match id {
+        .OscShape => p.osc_shape
+        .Detune => p.detune
+        .SubLevel => p.sub_level
+        .Unison => p.unison
+        .Noise => p.noise
+        .GlideMs => p.glide_ms
+        .CutoffHz => p.cutoff_hz
+        .Resonance => p.resonance
+        .Drive => p.drive
+        .FilterEnv => p.filter_env
+        .AttackMs => p.attack_ms
+        .DecayMs => p.decay_ms
+        .Sustain => p.sustain
+        .ReleaseMs => p.release_ms
+        .LfoRateHz => p.lfo_rate_hz
+        .LfoDepth => p.lfo_depth
+        .Drift => p.drift
+        .ChorusMix => p.chorus_mix
+        .DelayMix => p.delay_mix
+        .DelayFeedback => p.delay_feedback
+        .ReverbMix => p.reverb_mix
+        .ReverbDecay => p.reverb_decay
+        .Warmth => p.warmth
+        .MasterGain => p.master_gain
+    }
+}
+
+/// Clamps and writes display-unit `val` for `id` on `p`.
+pub fn SynthParams.set_value(mut p: SynthParams, id: ParamId, val: f32) {
+    let sp = param_spec(id)
+    let clamped = clamp_finite(val, sp.min_val, sp.max_val, sp.default_val)
+    match id {
+        .OscShape => p.osc_shape = std.f32.floor(clamped + 0.5)
+        .Detune => p.detune = clamped
+        .SubLevel => p.sub_level = clamped
+        .Unison => p.unison = std.f32.floor(clamped + 0.5)
+        .Noise => p.noise = clamped
+        .GlideMs => p.glide_ms = clamped
+        .CutoffHz => p.cutoff_hz = clamped
+        .Resonance => p.resonance = clamped
+        .Drive => p.drive = clamped
+        .FilterEnv => p.filter_env = clamped
+        .AttackMs => p.attack_ms = clamped
+        .DecayMs => p.decay_ms = clamped
+        .Sustain => p.sustain = clamped
+        .ReleaseMs => p.release_ms = clamped
+        .LfoRateHz => p.lfo_rate_hz = clamped
+        .LfoDepth => p.lfo_depth = clamped
+        .Drift => p.drift = clamped
+        .ChorusMix => p.chorus_mix = clamped
+        .DelayMix => p.delay_mix = clamped
+        .DelayFeedback => p.delay_feedback = clamped
+        .ReverbMix => p.reverb_mix = clamped
+        .ReverbDecay => p.reverb_decay = clamped
+        .Warmth => p.warmth = clamped
+        .MasterGain => p.master_gain = clamped
+    }
+}
+
+pub fn SynthParams.normalized(p: SynthParams, id: ParamId) -> f32 {
+    param_to_normalized(id, p.value(id))
+}
+
+pub fn SynthParams.set_normalized(mut p: SynthParams, id: ParamId, norm: f32) {
+    p.set_value(id, param_from_normalized(id, norm))
+}
+
+pub fn SynthParams.value_by_key(p: SynthParams, key: str) -> Option<f32> {
+    let id = param_from_key(key) ?? return .None
+    .Some(p.value(id))
+}
+
+pub fn SynthParams.set_by_key(mut p: SynthParams, key: str, val: f32) -> bool {
+    let id = param_from_key(key) ?? return false
+    p.set_value(id, val)
+    true
+}
+
+/// Sanitizes every numeric parameter in `p` back into valid finite ranges.
+pub fn SynthParams.sanitized(p: SynthParams) -> SynthParams {
+    let out = p.clone()
+    for id in all_param_ids() {
+        out.set_value(id, out.value(id))
+    }
+    out
+}
+
+priv fn fmt_fixed1(v: f32) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = std.f32.floor(mag * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn fmt_int(v: f32) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let n = std.f32.floor(mag + 0.5).to_u64()
+    if neg { "-${n}" } else { "${n}" }
+}
+
+/// Formats `id`'s current value as a crisp tabular readout for UI knobs and CLI output.
+pub fn SynthParams.format_value(p: SynthParams, id: ParamId) -> str {
+    let v = p.value(id)
+    match id {
+        .OscShape => {
+            let idx = std.f32.floor(v + 0.5).to_i32()
+            match idx {
+                0 => "SAW"
+                1 => "PULSE"
+                2 => "TRI"
+                _ => "SINE"
+            }
+        }
+        .CutoffHz => if v >= 1000.0 { "${fmt_fixed1(v / 1000.0)} kHz" } else { "${fmt_int(v)} Hz" }
+        .LfoRateHz => "${fmt_fixed1(v)} Hz"
+        .ReverbDecay => "${fmt_fixed1(v)} s"
+        .AttackMs | .DecayMs | .ReleaseMs | .GlideMs => {
+            if v >= 1000.0 { "${fmt_fixed1(v / 1000.0)} s" } else { "${fmt_int(v)} ms" }
+        }
+        .Detune => "${fmt_fixed1(v)} ct"
+        .Unison => "${fmt_int(v)}v"
+        .Drive => "${fmt_fixed1(v)}x"
+        .FilterEnv => "${fmt_fixed1(v)} oct"
+        .SubLevel | .Resonance | .Sustain | .LfoDepth | .Drift | .ChorusMix | .DelayMix | .DelayFeedback | .ReverbMix | .Warmth | .MasterGain => {
+            "${fmt_int(v * 100.0)}%"
+        }
+        .Noise => "${fmt_int(v * 200.0)}%"
+    }
+}
+
+pub fn SynthParams.to_json(p: SynthParams) -> str {
+    std.json.encode<SynthParams>(p)
+}
+
+pub fn SynthParams.from_json(raw: str) -> Option<SynthParams> {
+    let parsed = (try std.json.decode<SynthParams>(raw)).ok() ?? return .None
+    .Some(parsed.sanitized())
+}
+
+/// Maps `p.osc_shape` (`0..3`) to `audio.OscShape`.
+pub fn SynthParams.audio_osc_shape(p: SynthParams) -> audio.OscShape {
+    match std.f32.floor(p.osc_shape + 0.5).to_i32() {
+        1 => audio.OscShape.Pulse
+        2 => audio.OscShape.Tri
+        3 => audio.OscShape.Sine
+        _ => audio.OscShape.Saw
+    }
+}
+
+/// Maps `p.osc_shape` (`0..3`) to `audio.FmAlgo`.
+pub fn SynthParams.audio_fm_algo(p: SynthParams) -> audio.FmAlgo {
+    match std.f32.floor(p.osc_shape + 0.5).to_i32() {
+        1 => audio.FmAlgo.ThreeToOne
+        2 => audio.FmAlgo.Stack4
+        3 => audio.FmAlgo.Additive4
+        _ => audio.FmAlgo.TwoTwo
+    }
+}
+
+/// Maps `p.osc_shape` (`0..3`) to `audio.ChipWave`.
+pub fn SynthParams.audio_chip_wave(p: SynthParams) -> audio.ChipWave {
+    match std.f32.floor(p.osc_shape + 0.5).to_i32() {
+        1 => audio.ChipWave.Triangle
+        2 => audio.ChipWave.NoiseMetallic
+        3 => audio.ChipWave.Noise
+        _ => audio.ChipWave.Pulse
+    }
+}
+
+/// Converts `SynthParams` into an `audio.AnalogPatch` for `audio.AnalogPolySynth`.
+pub fn SynthParams.to_analog_patch(p: SynthParams) -> audio.AnalogPatch {
+    let shape1 = p.audio_osc_shape()
+    let shape2 = match shape1 {
+        audio.OscShape.Saw => audio.OscShape.Pulse
+        audio.OscShape.Pulse => audio.OscShape.Saw
+        audio.OscShape.Tri => audio.OscShape.Saw
+        audio.OscShape.Sine => audio.OscShape.Tri
+    }
+    let uni_i = std.f32.floor(clamp_finite(p.unison, 1.0, 8.0, 2.0) + 0.5).to_u8()
+    let lfo_d = clamp_finite(p.lfo_depth, 0.0, 1.0, 0.22)
+    audio.AnalogPatch {
+        osc1_shape: shape1
+        osc1_level: 0.62
+        osc1_pw: 0.42
+        osc2_shape: shape2
+        osc2_level: 0.52
+        osc2_pw: 0.36
+        osc2_detune: clamp_finite(p.detune, 0.0, 50.0, 8.0)
+        sub_oct: if p.sub_level > 0.01 { 1u8 } else { 0u8 }
+        sub_shape: audio.OscShape.Pulse
+        sub_level: clamp_finite(p.sub_level, 0.0, 1.0, 0.38) * 0.72
+        noise_level: clamp_finite(p.noise, 0.0, 0.5, 0.02)
+        noise_pink: 0.65
+        unison: uni_i
+        unison_detune: clamp_finite(p.detune * 1.15, 0.0, 60.0, 10.0)
+        unison_spread: if uni_i > 1u8 { 0.72 } else { 0.20 }
+        hpf_cutoff_hz: 32.0
+        hpf_res: 0.10
+        lpf_cutoff_hz: clamp_finite(p.cutoff_hz, 40.0, 16000.0, 1400.0)
+        lpf_res: clamp_finite(p.resonance, 0.0, 0.95, 0.28)
+        lpf_drive: clamp_finite(p.drive, 0.5, 4.0, 1.45)
+        lpf_keytrack: 0.50
+        lpf_vel_oct: 1.15
+        lpf_env_oct: clamp_finite(p.filter_env, -4.0, 6.0, 2.2)
+        amp_attack_ms: clamp_finite(p.attack_ms, 1.0, 2000.0, 12.0)
+        amp_decay_ms: clamp_finite(p.decay_ms, 10.0, 4000.0, 280.0)
+        amp_sustain: clamp_finite(p.sustain, 0.0, 1.0, 0.72)
+        amp_release_ms: clamp_finite(p.release_ms, 10.0, 4000.0, 320.0)
+        mod_attack_ms: clamp_finite(p.attack_ms * 1.1, 1.0, 2000.0, 14.0)
+        mod_decay_ms: clamp_finite(p.decay_ms * 1.15, 10.0, 4000.0, 320.0)
+        mod_sustain: clamp_finite(p.sustain * 0.45, 0.0, 1.0, 0.30)
+        mod_release_ms: clamp_finite(p.release_ms * 0.9, 10.0, 4000.0, 280.0)
+        lfo1_shape: audio.LfoShape.Sine
+        lfo1_rate_hz: clamp_finite(p.lfo_rate_hz, 0.05, 20.0, 2.4)
+        lfo1_pitch_cents: lfo_d * 10.0
+        lfo1_pwm: lfo_d * 0.26
+        lfo1_cutoff_oct: lfo_d * 1.35
+        lfo2_shape: audio.LfoShape.Tri
+        lfo2_rate_hz: clamp_finite(p.lfo_rate_hz * 0.25, 0.05, 10.0, 0.6)
+        lfo2_cutoff_oct: lfo_d * 0.45
+        glide_ms: clamp_finite(p.glide_ms, 0.0, 500.0, 12.0)
+        drift: clamp_finite(p.drift, 0.0, 1.0, 0.32)
+        drift_cents: 6.0
+        pan_spread: 0.38
+        vel_amp: 0.68
+        gain: 0.34
+    }
+}
+
+/// Converts `SynthParams` into an `audio.ReeseTone` for `audio.ReeseBass`.
+pub fn SynthParams.to_reese_tone(p: SynthParams) -> audio.ReeseTone {
+    let grit = clamp_finite((p.drive - 0.5) / 3.5, 0.0, 1.0, 0.3)
+    audio.ReeseTone {
+        cutoff_hz: clamp_finite(p.cutoff_hz, 60.0, 14000.0, 520.0)
+        resonance: clamp_finite(p.resonance, 0.0, 0.90, 0.28)
+        grit
+        warm: clamp_finite(p.warmth, 0.0, 1.0, 0.55)
+        detune_cents: clamp_finite(p.detune, 2.0, 45.0, 14.0)
+        interval_st: if p.unison >= 4.0 { 12.0 } else { 0.0 }
+        pair_b_mix: if p.unison >= 3.0 { 0.45 } else { 0.0 }
+        reese_mix: 0.65
+        sub_mix: clamp_finite(0.55 + p.sub_level * 0.65, 0.2, 1.3, 0.85)
+        env_amt: clamp_finite(p.filter_env * 0.5, 0.0, 3.0, 1.0)
+    }
+}
+
+/// Converts `SynthParams` into a custom 4-op `audio.FmPatch` for `audio.FmVoice`.
+pub fn SynthParams.to_fm_patch(p: SynthParams) -> audio.FmPatch {
+    let algo = p.audio_fm_algo()
+    let bright = param_to_normalized(.CutoffHz, p.cutoff_hz)
+    let mod_idx = clamp_finite(0.20 + bright * 1.45 + p.resonance * 0.65, 0.1, 3.5, 0.8)
+    let det_ratio = 1.0 + clamp_finite(p.detune, 0.0, 50.0, 8.0) * 0.0005
+    let ratios: [f32; 4] = match algo {
+        audio.FmAlgo.TwoTwo => [1.0, 2.0, det_ratio, 3.0 * det_ratio]
+        audio.FmAlgo.ThreeToOne => [1.0, 2.0, 4.01 * det_ratio, 7.02]
+        audio.FmAlgo.Stack4 => [1.0, 1.5, 3.0, 5.01]
+        audio.FmAlgo.Additive4 => [1.0, 2.0, 3.0, 4.0]
+    }
+    let carrier_env = audio.FmOpEnv {
+        attack_ms: clamp_finite(p.attack_ms, 0.8, 2000.0, 8.0)
+        decay_ms: clamp_finite(p.decay_ms * 2.5, 20.0, 8000.0, 600.0)
+        sustain: clamp_finite(p.sustain, 0.0, 1.0, 0.5)
+        release_ms: clamp_finite(p.release_ms, 15.0, 5000.0, 320.0)
+    }
+    let mod_env = audio.FmOpEnv {
+        attack_ms: clamp_finite(p.attack_ms * 0.6, 0.5, 1500.0, 4.0)
+        decay_ms: clamp_finite(p.decay_ms * 1.2, 15.0, 5000.0, 280.0)
+        sustain: clamp_finite(p.sustain * 0.35, 0.0, 1.0, 0.2)
+        release_ms: clamp_finite(p.release_ms * 0.75, 15.0, 4000.0, 220.0)
+    }
+    audio.FmPatch {
+        algo
+        ratios
+        levels: [0.64, 0.26, 0.58, 0.22]
+        mod_index: mod_idx
+        feedback: clamp_finite(0.05 + p.warmth * 0.25, 0.0, 0.45, 0.12)
+        envs: [carrier_env, mod_env, carrier_env, mod_env]
+    }
+}
