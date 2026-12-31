@@ -1,0 +1,254 @@
+/// Deterministic tests for Pulse's offline renderer, 16/24/32-bit WAV export,
+/// silent-critic audio QA, and 32-band logarithmic FFT spectrum analyzer.
+/// Zero `pub` declarations (verified by `tools/style_lint.blood`).
+namespace pulse
+
+priv fn synth_mono_sine(hz: f32, amp: f32, len: u64, sr: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    let two_pi = 6.283185307179586
+    let step = two_pi * hz.to_f64() / sr.to_f64()
+    for i in 0..len {
+        out.push((amp.to_f64() * std.f64.sin(step * i.to_f64())).to_f32())
+    }
+    out
+}
+
+priv fn max_sample_diff(a: audio.Buffer, b: audio.Buffer) -> f32 {
+    let n = if a.samples.len() < b.samples.len() { a.samples.len() } else { b.samples.len() }
+    let best: f32 = 0.0
+    for i in 0..n {
+        let d = (a.samples[i] - b.samples[i]).abs()
+        if d > best { best = d }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drive_smoother_zero_alloc(mut sm: SpectrumSmoother, hot: [f32; 32], quiet: [f32; 32]) -> (f32, f32, f32) {
+    for _ in 0..10 {
+        sm.update(hot, 1.0 / 60.0)
+    }
+    let after_attack = sm.bands[13]
+    for _ in 0..8 {
+        sm.update(quiet, 1.0 / 60.0)
+    }
+    let held_peak = sm.peaks[13]
+    for _ in 0..45 {
+        sm.update(quiet, 1.0 / 60.0)
+    }
+    let decayed_peak = sm.peaks[13]
+    (after_attack, held_peak, decayed_peak)
+}
+
+test "qa.render: deterministic bounce and 16/24/32-bit WAV encode-decode round-trip" {
+    assert(WavFormat.Pcm16.name() == "pcm16" && WavFormat.Pcm16.bits_per_sample() == 16u16)
+    assert(WavFormat.Pcm24.name() == "pcm24" && WavFormat.Pcm24.bits_per_sample() == 24u16)
+    assert(WavFormat.Float32.name() == "float32" && WavFormat.Float32.bits_per_sample() == 32u16)
+    assert(WavFormat.from_name("16") == .Some(.Pcm16))
+    assert(WavFormat.from_name("PCM24") == .Some(.Pcm24))
+    assert(WavFormat.from_name("f32") == .Some(.Float32))
+    assert(WavFormat.from_name("mp3") is .None)
+
+    let entry = preset_at(0)
+    let pat = pattern_at(0)
+    pat.bpm = 160.0
+
+    // Determinism: identical inputs + seed yield bit-identical mastered buffers.
+    let buf_a = render_groove_buffer(entry.params, pat, 1, DEFAULT_MASTER_LUFS, DEFAULT_RENDER_SEED)
+    let buf_b = render_groove_buffer(entry.params, pat, 1, DEFAULT_MASTER_LUFS, DEFAULT_RENDER_SEED)
+    assert(buf_a.sample_rate == audio.SR)
+    assert(buf_a.frames() == pat.bar_frames())
+    assert(buf_a.frames() == buf_b.frames())
+    assert(max_sample_diff(buf_a, buf_b) == 0.0)
+
+    let raw = render_raw_groove_buffer(entry.params, pat, 1, DEFAULT_RENDER_SEED)
+    assert(raw.frames() == pat.bar_frames())
+
+    // 16-bit, 24-bit, and 32-bit float WAV encode + decode integrity.
+    let fmts: [WavFormat; 3] = [.Pcm16, .Pcm24, .Float32]
+    let tols: [f32; 3] = [0.0005, 0.00002, 0.000002]
+    for fi in 0..3 {
+        let wav = encode_wav_bytes(buf_a, fmts[fi])?
+        assert(wav.len() > 44)
+        assert(wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F')
+        let decoded = audio.decode_wav(wav.view_of())?
+        assert(decoded.sample_rate == audio.SR)
+        assert(decoded.frames() == buf_a.frames())
+        assert(max_sample_diff(buf_a, decoded) <= tols[fi])
+    }
+}
+
+test "qa.render: preset preview and MemFs write_wav_file" {
+    let entry = preset_at(0)
+    let default_pat = pattern_at(0)
+    let preview = render_preset_preview("Crimson Moon", 1) ?? { assert(false); return }
+    assert(preview.frames() == default_pat.bar_frames())
+    assert(render_preset_preview("Unknown Preset Name", 1) is .None)
+
+    // Pure in-memory file export via std.sys.MemFs (zero disk I/O, zero .Live provider).
+    let fast_pat = pattern_at(0)
+    fast_pat.bpm = 160.0
+    provide { std.sys.MemFs } {
+        let written = write_wav_file("crimson.wav", entry.params, fast_pat, 1, .Pcm24, DEFAULT_MASTER_LUFS)?
+        let disk = std.sys.Fs.read("crimson.wav")?
+        assert(written == disk.len())
+        assert(written > 44)
+        let decoded = audio.decode_wav(disk.view_of())?
+        assert(decoded.sample_rate == audio.SR)
+        assert(decoded.frames() == fast_pat.bar_frames())
+    }
+}
+
+priv fn assert_preset_passes_critic(preset_name: str) {
+    let pat = pattern_at(0)
+    let entry = preset_by_name(preset_name) ?? { assert(false); return }
+    let rep = run_synth_qa(entry.params, pat, 2, QA_DEFAULT_TARGET_LUFS)
+    assert(rep.passed)
+    assert(rep.preset_name == entry.name)
+    assert(rep.pattern_name == pat.name)
+    assert(rep.sample_rate == audio.SR)
+    assert(rep.bars == 2)
+    assert((rep.integrated_lufs - QA_DEFAULT_TARGET_LUFS).abs() <= QA_DEFAULT_LUFS_TOL)
+    assert(rep.true_peak_dbtp <= QA_DEFAULT_MAX_DBTP)
+    assert(rep.click_count == 0 && rep.clipped_samples == 0)
+    assert(rep.seam_ok && rep.seam_delta <= QA_DEFAULT_MAX_SEAM)
+    assert(rep.stereo_correlation >= 0.15)
+    assert(rep.dc_offset < 0.005)
+    assert(rep.notes.len() == 0)
+    if rep.bar_env_corr is .Some(corr) {
+        assert(corr > 0.5)
+    } else {
+        assert(false)
+    }
+
+    // Verify JSON serialization round-trip and human-readable summary table.
+    let json = rep.to_json()
+    let restored = AudioQaReport.from_json(json) ?? { assert(false); return }
+    assert(restored.passed == rep.passed)
+    assert(restored.preset_name == rep.preset_name)
+    assert(restored.frames == rep.frames)
+    assert((restored.integrated_lufs - rep.integrated_lufs).abs() < 0.01)
+
+    let table = rep.to_summary_table()
+    assert(table.contains("[PASS]"))
+    assert(table.contains(entry.name))
+    assert(table.contains("LUFS"))
+    assert(table.contains("dBTP"))
+    assert(table.contains("Spectrum"))
+    assert(table.contains("Critic"))
+}
+
+test "qa.critic: analog curated presets pass silent-critic QA with JSON and summary table" {
+    assert_preset_passes_critic("Crimson Moon")
+    assert_preset_passes_critic("Juno Velvet")
+    assert(AudioQaReport.from_json("{invalid") is .None)
+}
+
+test "qa.critic: FM and Reese curated presets pass silent-critic QA" {
+    assert_preset_passes_critic("FM Crystal Bell")
+    assert_preset_passes_critic("Tectonic Reese")
+}
+
+test "qa.critic: catches clipping, DC offset, silent/corrupt buffers with actionable notes" {
+    // Silent buffer fails loudness target and explains why.
+    let silent = audio.Buffer.silent(audio.SR, 4800)
+    let rep_s = analyze_buffer_qa(silent, 2400, "Silent", "None", "Analog")
+    assert(!rep_s.passed)
+    assert(rep_s.notes.len() > 0)
+    assert(rep_s.to_summary_table().contains("[FAIL]"))
+
+    // Clipped DC-biased buffer fails clipping/DC/peak checks.
+    let bad = audio.Buffer.silent(audio.SR, 4800)
+    for i in 0..bad.samples.len() {
+        bad.samples[i] = 1.5
+    }
+    let rep_b = analyze_buffer_qa(bad, 2400, "Clipped", "Bad", "Analog")
+    assert(!rep_b.passed)
+    assert(rep_b.clipped_samples > 0)
+    assert(rep_b.dc_offset > 0.5)
+    assert(rep_b.notes.len() >= 2)
+    assert(rep_b.to_summary_table().contains("Notes"))
+
+    // NaN-corrupted buffer stays finite in AudioQaReport so JSON encoding never fails.
+    let corrupt = audio.Buffer.silent(audio.SR, 1024)
+    corrupt.samples[10] = 0.0 / 0.0
+    let rep_c = analyze_buffer_qa(corrupt, 512, "Corrupt", "Bad", "Analog")
+    assert(!rep_c.passed)
+    assert(std.f32.is_finite(rep_c.integrated_lufs))
+    assert(std.f32.is_finite(rep_c.sub_spread_db))
+    assert(AudioQaReport.from_json(rep_c.to_json()) is .Some(_))
+}
+
+test "qa.meters: 32-band log FFT peaks cleanly on 440 Hz sine and smooths with zero allocs" {
+    assert(SPECTRUM_BANDS == 32 && SPECTRUM_FFT_N == 2048)
+
+    // Monotonic log band centers and exact round-trip frequency mapping.
+    let prev_hz: f32 = 0.0
+    for b in 0..SPECTRUM_BANDS {
+        let c = spectrum_band_center_hz(b)
+        assert(c > prev_hz && c >= SPECTRUM_MIN_HZ && c <= SPECTRUM_MAX_HZ)
+        assert(spectrum_band_for_hz(c) == b)
+        prev_hz = c
+    }
+
+    // 440 Hz pure sine at 48 kHz -> FFT bin spacing = 23.4375 Hz.
+    let sine440 = synth_mono_sine(440.0, 0.5, SPECTRUM_FFT_N, audio.SR)
+    let (bands, centroid, peak_hz) = analyze_spectrum_detailed(sine440.view_of(), audio.SR)
+    assert((peak_hz - 440.0).abs() <= 24.0)
+    assert((centroid - 440.0).abs() <= 45.0)
+
+    let expected_band = spectrum_band_for_hz(440.0)
+    let max_band: u64 = 0
+    let max_val: f32 = -1.0
+    for b in 0..SPECTRUM_BANDS {
+        assert(std.f32.is_finite(bands[b]) && bands[b] >= 0.0 && bands[b] <= 1.0)
+        if bands[b] > max_val {
+            max_val = bands[b]
+            max_band = b
+        }
+    }
+    assert(max_band == expected_band)
+    assert(bands[expected_band] > 0.70)
+    assert(bands[0] < 0.10 && bands[30] < 0.10)
+
+    // Short 256-sample scope window zero-pads cleanly and peaks within +/- 1 band of 440 Hz.
+    let short_sine = synth_mono_sine(440.0, 0.5, 256, audio.SR)
+    let short_bands = analyze_spectrum_mono(short_sine.view_of(), audio.SR)
+    let s_max_band: u64 = 0
+    let s_max_val: f32 = -1.0
+    for b in 0..SPECTRUM_BANDS {
+        if short_bands[b] > s_max_val {
+            s_max_val = short_bands[b]
+            s_max_band = b
+        }
+    }
+    let band_delta = if s_max_band >= expected_band { s_max_band - expected_band } else { expected_band - s_max_band }
+    assert(band_delta <= 1 && s_max_val > 0.60)
+
+    // Real rendered buffer produces non-zero 32-band snapshot and valid JSON.
+    let rendered = render_groove_buffer(preset_at(0).params, pattern_at(0), 1)
+    let buf_bands = analyze_spectrum_buffer(rendered)
+    let active_bands: u64 = 0
+    for b in 0..SPECTRUM_BANDS {
+        assert(std.f32.is_finite(buf_bands[b]) && buf_bands[b] >= 0.0 && buf_bands[b] <= 1.0)
+        if buf_bands[b] > 0.05 { active_bands += 1 }
+    }
+    assert(active_bands >= 8)
+    let snap = spectrum_snapshot_from_buffer(rendered)
+    assert(snap.bands.len() == SPECTRUM_BANDS && snap.peaks.len() == SPECTRUM_BANDS)
+    assert(snap.centroid_hz > 50.0 && snap.peak_hz > 20.0)
+    assert(snap.to_json().contains("centroid_hz"))
+
+    // Stateful smoother runs under @budget(max_heap_allocs: 0), holds peaks, and decays cleanly.
+    let sm = SpectrumSmoother.new()
+    let quiet: [f32; 32] = [0.0; 32]
+    let (attack, held, decayed) = drive_smoother_zero_alloc(mut sm, bands, quiet)
+    assert(attack > 0.65)
+    assert(held >= attack - 0.01)
+    assert(decayed < held - 0.05)
+
+    let sm_snap = sm.to_snapshot(centroid, peak_hz)
+    assert(sm_snap.bands.len() == SPECTRUM_BANDS && sm_snap.peaks.len() == SPECTRUM_BANDS)
+    sm.reset()
+    assert(sm.bands[13] == 0.0 && sm.peaks[13] == 0.0)
+}

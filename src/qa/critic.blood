@@ -1,0 +1,235 @@
+/// Silent-critic audio QA engine combining `pkg/audio`'s `analyze_qa_loop`, `analyze_critic`,
+/// and `attack_contrast_db` into a JSON-serializable report and ASCII summary table.
+namespace pulse
+
+pub const QA_DEFAULT_TARGET_LUFS: f32 = -14.0
+pub const QA_DEFAULT_LUFS_TOL: f32 = 1.5
+pub const QA_DEFAULT_MAX_DBTP: f32 = -0.8
+pub const QA_DEFAULT_MAX_SEAM: f32 = 0.08
+
+/// Complete objective audio QA & silent-critic verdict for CLI/MCP agents and automated tests.
+@derive(Eq, Show, std.Json)
+pub struct AudioQaReport {
+    pub preset_name: str
+    pub pattern_name: str
+    pub engine: str
+    pub sample_rate: u32
+    pub frames: u64
+    pub duration_ms: u64
+    pub bars: u64
+    pub integrated_lufs: f32
+    pub max_momentary_lufs: f32
+    pub true_peak_dbtp: f32
+    pub lra_lu: f32
+    pub rms_dbfs: f32
+    pub peak_dbfs: f32
+    pub crest_factor_db: f32
+    pub sub_db: f32
+    pub low_db: f32
+    pub mid_db: f32
+    pub high_db: f32
+    pub sub_side_db: f32
+    pub stereo_correlation: f32
+    pub dc_offset: f32
+    pub click_count: u64
+    pub max_step: f32
+    pub seam_delta: f32
+    pub seam_ok: bool
+    pub clipped_samples: u64
+    pub sub_spread_db: f32
+    pub bar_env_corr: Option<f32>
+    pub sharp_transients: u64
+    pub attack_contrast_db: Option<f32>
+    pub passed: bool
+    pub notes: Vec<str>
+}
+
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn finite_opt(v: Option<f32>) -> Option<f32> {
+    match v {
+        .Some(x) => if std.f32.is_finite(x) { .Some(x) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn fmt_qa_fixed(v: f32, decimals: u64) -> str {
+    if !std.f32.is_finite(v) { return "n/a" }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scale: u64 = if decimals == 4 { 10000 } else { 100 }
+    let scaled = std.f64.floor(mag.to_f64() * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if decimals == 4 {
+        let pad = if frac < 10 {
+            "000${frac}"
+        } else if frac < 100 {
+            "00${frac}"
+        } else if frac < 1000 {
+            "0${frac}"
+        } else {
+            "${frac}"
+        }
+        "${sign}${whole}.${pad}"
+    } else {
+        let pad = if frac < 10 { "0${frac}" } else { "${frac}" }
+        "${sign}${whole}.${pad}"
+    }
+}
+
+priv fn fmt_qa_opt(v: Option<f32>, suffix: str, decimals: u64) -> str {
+    match v {
+        .Some(x) => "${fmt_qa_fixed(x, decimals)}${suffix}"
+        .None => "n/a"
+    }
+}
+
+priv fn collect_qa_notes(
+    qa: audio.QaReport,
+    target_lufs: f32,
+    lufs_tol: f32,
+    max_dbtp: f32,
+) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !std.f32.is_finite(qa.integrated_lufs) || qa.frames == 0 {
+        notes.push("unmeasurable or non-finite audio buffer")
+        return notes
+    }
+    if (qa.integrated_lufs - target_lufs).abs() > lufs_tol {
+        notes.push("integrated LUFS ${fmt_qa_fixed(qa.integrated_lufs, 2)} outside target ${fmt_qa_fixed(target_lufs, 2)} +/- ${fmt_qa_fixed(lufs_tol, 2)}")
+    }
+    if qa.true_peak_dbtp > max_dbtp {
+        notes.push("true peak ${fmt_qa_fixed(qa.true_peak_dbtp, 2)} dBTP exceeds ${fmt_qa_fixed(max_dbtp, 2)} dBTP")
+    }
+    if qa.clipped_samples > 0 {
+        notes.push("${qa.clipped_samples} clipped sample(s) detected")
+    }
+    if qa.click_count > 0 {
+        notes.push("${qa.click_count} digital click discontinuity(ies) detected")
+    }
+    if !qa.seam_ok {
+        notes.push("loop seam delta ${fmt_qa_fixed(qa.seam_delta, 4)} exceeded threshold")
+    }
+    if qa.stereo_correlation < 0.15 {
+        notes.push("stereo correlation ${fmt_qa_fixed(qa.stereo_correlation, 4)} below 0.15 mono-safety floor")
+    }
+    if qa.dc_offset >= 0.005 {
+        notes.push("DC offset ${fmt_qa_fixed(qa.dc_offset, 4)} exceeded 0.005")
+    }
+    notes
+}
+
+/// Evaluates `buf` using `pkg/audio`'s full ITU-R BS.1770-4 QA suite, silent-critic loop metrics,
+/// and transient attack contrast.
+pub fn analyze_buffer_qa(
+    buf: audio.Buffer,
+    bar_frames: u64,
+    preset_name: str = "Custom",
+    pattern_name: str = "Custom",
+    engine: str = "Analog",
+    target_lufs: f32 = QA_DEFAULT_TARGET_LUFS,
+    lufs_tol: f32 = QA_DEFAULT_LUFS_TOL,
+    max_dbtp: f32 = QA_DEFAULT_MAX_DBTP,
+    max_seam: Option<f32> = .Some(QA_DEFAULT_MAX_SEAM),
+) -> AudioQaReport {
+    let qa = audio.analyze_qa_loop(buf, target_lufs, lufs_tol, max_dbtp, max_seam)
+    let critic = audio.analyze_critic(buf, bar_frames)
+    let contrast = finite_opt(buf.attack_contrast_db())
+    let notes = collect_qa_notes(qa, target_lufs, lufs_tol, max_dbtp)
+
+    AudioQaReport {
+        preset_name: preset_name.clone()
+        pattern_name: pattern_name.clone()
+        engine: engine.clone()
+        sample_rate: qa.sample_rate
+        frames: qa.frames
+        duration_ms: qa.duration_ms
+        bars: critic.bars
+        integrated_lufs: finite_or(qa.integrated_lufs, -120.0)
+        max_momentary_lufs: finite_or(qa.max_momentary_lufs, -120.0)
+        true_peak_dbtp: finite_or(qa.true_peak_dbtp, -120.0)
+        lra_lu: finite_or(qa.lra_lu, 0.0)
+        rms_dbfs: finite_or(qa.rms_dbfs, -120.0)
+        peak_dbfs: finite_or(qa.peak_dbfs, -120.0)
+        crest_factor_db: finite_or(qa.crest_factor_db, 0.0)
+        sub_db: finite_or(qa.sub_db, -120.0)
+        low_db: finite_or(qa.low_db, -120.0)
+        mid_db: finite_or(qa.mid_db, -120.0)
+        high_db: finite_or(qa.high_db, -120.0)
+        sub_side_db: finite_or(qa.sub_side_db, -120.0)
+        stereo_correlation: finite_or(qa.stereo_correlation, 0.0)
+        dc_offset: finite_or(qa.dc_offset, 0.0)
+        click_count: qa.click_count
+        max_step: finite_or(qa.max_step, 0.0)
+        seam_delta: finite_or(qa.seam_delta, 0.0)
+        seam_ok: qa.seam_ok
+        clipped_samples: qa.clipped_samples
+        sub_spread_db: finite_or(critic.sub_spread_db, 0.0)
+        bar_env_corr: finite_opt(critic.bar_env_corr)
+        sharp_transients: critic.sharp_transients
+        attack_contrast_db: contrast
+        passed: qa.passed
+        notes
+    }
+}
+
+/// Renders a deterministic `bars`-bar groove loop for `(params, pattern)` and runs the full
+/// silent-critic QA battery against studio targets.
+pub fn run_synth_qa(
+    params: SynthParams,
+    pattern: SequencerPattern,
+    bars: u64 = 2,
+    target_lufs: f32 = QA_DEFAULT_TARGET_LUFS,
+    seed: u64 = DEFAULT_RENDER_SEED,
+) -> AudioQaReport {
+    let clean_p = params.sanitized()
+    let clean_pat = pattern.sanitized()
+    let buf = render_groove_buffer(clean_p, clean_pat, bars, target_lufs, seed)
+    analyze_buffer_qa(
+        buf,
+        clean_pat.bar_frames(),
+        clean_p.preset_name,
+        clean_pat.name,
+        clean_p.engine.label(),
+        target_lufs,
+        QA_DEFAULT_LUFS_TOL,
+        QA_DEFAULT_MAX_DBTP,
+        .Some(QA_DEFAULT_MAX_SEAM),
+    )
+}
+
+/// Serializes `rep` to JSON for CLI (`pulse qa --json`) and MCP tool output.
+pub fn AudioQaReport.to_json(rep: AudioQaReport) -> str {
+    std.json.encode<AudioQaReport>(rep)
+}
+
+/// Parses an `AudioQaReport` from JSON.
+pub fn AudioQaReport.from_json(raw: str) -> Option<AudioQaReport> {
+    (try std.json.decode<AudioQaReport>(raw)).ok()
+}
+
+/// Formats `rep` as a compact, human- and agent-readable studio QA summary table.
+pub fn AudioQaReport.to_summary_table(rep: AudioQaReport) -> str {
+    let verdict = if rep.passed { "PASS" } else { "FAIL" }
+    let seam_tag = if rep.seam_ok { "ok" } else { "FAIL" }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("Pulse Audio QA [$verdict] — ${rep.preset_name} (${rep.engine}) | ${rep.pattern_name}\n")
+    out.push_str("------------------------------------------------------------------------\n")
+    out.push_str("Format   : ${rep.sample_rate} Hz | ${rep.frames} frames (${rep.duration_ms} ms, ${rep.bars} bars)\n")
+    out.push_str("Loudness : ${fmt_qa_fixed(rep.integrated_lufs, 2)} LUFS | Max Mom ${fmt_qa_fixed(rep.max_momentary_lufs, 2)} LUFS | Peak ${fmt_qa_fixed(rep.true_peak_dbtp, 2)} dBTP\n")
+    out.push_str("Dynamics : LRA ${fmt_qa_fixed(rep.lra_lu, 2)} LU | RMS ${fmt_qa_fixed(rep.rms_dbfs, 2)} dBFS | Crest ${fmt_qa_fixed(rep.crest_factor_db, 2)} dB\n")
+    out.push_str("Spectrum : Sub ${fmt_qa_fixed(rep.sub_db, 2)} | Low ${fmt_qa_fixed(rep.low_db, 2)} | Mid ${fmt_qa_fixed(rep.mid_db, 2)} | High ${fmt_qa_fixed(rep.high_db, 2)} | <120Hz Side ${fmt_qa_fixed(rep.sub_side_db, 2)} dB\n")
+    out.push_str("Integrity: Corr ${fmt_qa_fixed(rep.stereo_correlation, 4)} | DC ${fmt_qa_fixed(rep.dc_offset, 4)} | Clicks ${rep.click_count} | Clip ${rep.clipped_samples} | Seam ${fmt_qa_fixed(rep.seam_delta, 4)} ($seam_tag)\n")
+    out.push_str("Critic   : Sub Spread ${fmt_qa_fixed(rep.sub_spread_db, 2)} dB | Bar Corr ${fmt_qa_opt(rep.bar_env_corr, "", 4)} | Transients ${rep.sharp_transients} | Attack ${fmt_qa_opt(rep.attack_contrast_db, " dB", 2)}\n")
+    if rep.notes.len() > 0 {
+        out.push_str("Notes    :\n")
+        for i in 0..rep.notes.len() {
+            out.push_str("  - ${rep.notes[i]}\n")
+        }
+    }
+    out.into_str_lossy()
+}
