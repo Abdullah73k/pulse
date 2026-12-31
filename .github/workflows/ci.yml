@@ -81,6 +81,11 @@ jobs:
           codesign --verify --deep --strict .build/Pulse.app
           ./.build/pulse --version
 
+      - name: Pure-Blood headless E2E smoke test (daemon, ctl, screenshot, QA, WAV, MCP)
+        run: |
+          set -euo pipefail
+          bash scripts/store.sh run tools/qa_smoke.blood
+
       - name: Package macOS tarball and verify installer dry-run
         run: |
           set -euo pipefail
