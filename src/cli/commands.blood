@@ -1,0 +1,226 @@
+/// CLI subcommand executors for Pulse (`ctl`, `render`, `qa`, `export-blood`, `update-check`).
+/// Returns standard POSIX exit codes: `0` success, `1` runtime/QA failure, `2` usage/invalid input.
+namespace pulse
+
+priv const CLI_RELEASES_URL: str = "https://github.com/Abdullah73k/pulse/releases"
+
+@derive(Eq, Show, std.Json)
+priv struct UpdateCheckJson {
+    priv current: str
+    priv status: str
+    priv latest: Option<str> = .None
+    priv asset: str
+    priv download_url: Option<str> = .None
+    priv sha256: Option<str> = .None
+    priv releases_url: str = "https://github.com/Abdullah73k/pulse/releases"
+}
+
+priv fn cli_write_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn collect_env_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    while std.sys.Env.arg(idx) is .Some(a) {
+        out.push(a)
+        idx += 1
+    }
+    out
+}
+
+priv fn cli_resolve_preset(preset_opt: Option<str>) -> Result<SynthParams, str> {
+    match preset_opt {
+        .None => .Ok(preset_at(0).params),
+        .Some(name) => match preset_by_name(name) {
+            .Some(entry) => .Ok(entry.params),
+            .None => {
+                let names = preset_names()
+                let joined = std.bytes.Bytes.new()
+                for i in 0..names.len() {
+                    if i > 0 { joined.push_str(", ") }
+                    joined.push_str(names[i])
+                }
+                let avail = (try joined.into_str()).ok() ?? ""
+                .Err("unknown preset '$name' (available: $avail)")
+            }
+        },
+    }
+}
+
+priv fn format_control_error(err: ControlError) -> str {
+    match err {
+        ControlError.NotRunning { path } =>
+            "Pulse is not running at $path (start Pulse or pass --socket)"
+        ControlError.TimedOut { path } =>
+            "timed out waiting for Pulse control socket at $path"
+        ControlError.FrameTooLarge { bytes, limit } =>
+            "control frame too large ($bytes > $limit bytes)"
+        ControlError.MalformedFrame { detail } =>
+            "malformed control frame: $detail"
+        ControlError.EmptyProbe =>
+            "control socket closed before replying"
+        ControlError.InvalidJson { detail } =>
+            "invalid JSON reply from Pulse: $detail"
+        ControlError.PeerRejected { detail } =>
+            "peer rejected by Pulse control socket: $detail"
+        ControlError.IoFailed { detail } =>
+            "control socket I/O error: $detail"
+    }
+}
+
+/// Execute `pulse ctl ...` against a running live or headless Pulse instance.
+priv fn run_ctl(
+    spec: CtlInvocation,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let sock = match spec.socket {
+        .Some(p) => p,
+        .None => control_default_socket_path(false),
+    }
+    let req = control_request_new(spec.cmd)
+    match control_send_command(sock, req, spec.timeout_ms) {
+        .Ok(reply) => {
+            if reply.ok {
+                cli_write_stdout("${reply.data_json}\n")
+                0
+            } else {
+                let msg = reply.error ?? "command failed"
+                std.sys.Stdio.eprintln("pulse ctl: $msg")
+                1
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("pulse ctl: ${format_control_error(err)}")
+            1
+        }
+    }
+}
+
+/// Execute `pulse render <out.wav> ...` deterministically offline via `src/qa/render.blood`.
+priv fn run_render(spec: RenderInvocation) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let params = match cli_resolve_preset(spec.preset) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("pulse render: $msg")
+            return 2
+        }
+    }
+    let pat = pattern_at(0)
+    if spec.bpm is .Some(b) {
+        pat.bpm = b
+    }
+    let written: Option<u64> = try write_wav_file(spec.path, params, pat, spec.bars.to_u64(), spec.format)
+    match written {
+        .Some(byte_len) => {
+            cli_write_stdout(
+                "rendered $byte_len bytes (${spec.format.name()}, ${spec.bars} bars, ${pat.bpm} BPM) -> ${spec.path}\n"
+            )
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("pulse render: failed to render or write WAV to '${spec.path}'")
+            1
+        }
+    }
+}
+
+/// Execute `pulse qa ...` offline via `src/qa/critic.blood`. Exits `1` when silent-critic fails.
+priv fn run_qa(spec: QaInvocation) -> u8 needs { std.sys.Stdio } {
+    let params = match cli_resolve_preset(spec.preset) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("pulse qa: $msg")
+            return 2
+        }
+    }
+    let rep = run_synth_qa(params, pattern_at(0), spec.bars.to_u64())
+    if spec.as_json {
+        cli_write_stdout("${rep.to_json()}\n")
+    } else {
+        cli_write_stdout("${rep.to_summary_table()}\n")
+    }
+    if rep.passed { 0 } else { 1 }
+}
+
+/// Execute `pulse export-blood ...` printing copy-paste-runnable Blood `pkg/audio` code.
+priv fn run_export_blood(spec: ExportBloodInvocation) -> u8 needs { std.sys.Stdio } {
+    let params = match cli_resolve_preset(spec.preset) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("pulse export-blood: $msg")
+            return 2
+        }
+    }
+    let code = generate_blood_code(params, pattern_at(0))
+    cli_write_stdout(code)
+    0
+}
+
+/// Execute `pulse update-check ...` using the pure-Blood updater protocol (`src/updater/`).
+priv fn run_update_check(spec: UpdateCheckInvocation) -> u8 needs { std.sys.Stdio } {
+    let current = match parse_semver(CLI_VERSION_STR) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("pulse update-check: invalid embedded version '$CLI_VERSION_STR'")
+            return 1
+        }
+    }
+    let expected_asset = macos_arm64_asset_name(current)
+    let report = match spec.release_json {
+        .None => UpdateCheckJson {
+            current: format_semver(current),
+            status: "offline",
+            asset: expected_asset,
+            releases_url: CLI_RELEASES_URL,
+        },
+        .Some(raw_json) => match parse_github_release_json(raw_json) {
+            .Err(_) => {
+                std.sys.Stdio.eprintln("pulse update-check: invalid GitHub release JSON payload")
+                return 2
+            }
+            .Ok(record) => match check_update(current, record, .None, spec.allow_prerelease) {
+                UpdateStatus.UpToDate { current: cur } => UpdateCheckJson {
+                    current: format_semver(cur),
+                    status: "up_to_date",
+                    latest: .Some(format_semver(cur)),
+                    asset: expected_asset,
+                    releases_url: CLI_RELEASES_URL,
+                },
+                UpdateStatus.Ahead { current: cur, latest } => UpdateCheckJson {
+                    current: format_semver(cur),
+                    status: "ahead",
+                    latest: .Some(format_semver(latest)),
+                    asset: expected_asset,
+                    releases_url: CLI_RELEASES_URL,
+                },
+                UpdateStatus.Available { current: cur, latest, asset, sha256, notes_url } => UpdateCheckJson {
+                    current: format_semver(cur),
+                    status: "available",
+                    latest: .Some(format_semver(latest)),
+                    asset: asset.name,
+                    download_url: .Some(asset.download_url),
+                    sha256,
+                    releases_url: notes_url,
+                },
+                UpdateStatus.Skipped { .. } => UpdateCheckJson {
+                    current: format_semver(current),
+                    status: "skipped",
+                    asset: expected_asset,
+                    releases_url: CLI_RELEASES_URL,
+                },
+            },
+        },
+    }
+
+    if spec.as_json {
+        cli_write_stdout("${std.json.encode<UpdateCheckJson>(report)}\n")
+    } else {
+        let line = match report.latest {
+            .Some(ver) => "pulse ${report.current} (status=${report.status}, latest=$ver, asset=${report.asset})\n"
+            .None => "pulse ${report.current} (status=${report.status}, asset=${report.asset}, releases=${report.releases_url})\n"
+        }
+        cli_write_stdout(line)
+    }
+    0
+}

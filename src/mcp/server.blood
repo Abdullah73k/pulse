@@ -1,0 +1,486 @@
+/// Official `pkg/mcp` + `pkg/mcp.stdio` server driving Pulse live over its Unix control socket
+/// with seamless offline synthesis, WAV export, codegen, and Silent Critic QA fallback.
+namespace pulse
+
+priv const MCP_MAX_LOG_ENTRIES: u64 = 128
+
+/// Stateful session backing offline fallback when no live Pulse GUI window is running.
+pub struct McpServerState {
+    pub socket_path: str
+    pub params: SynthParams
+    pub sequencer: SequencerState
+    pub active_notes: Vec<u8> = []
+    pub logs: Vec<str> = []
+}
+
+priv fn mcp_server_state_new(socket_path: str) -> McpServerState {
+    let st = McpServerState {
+        socket_path: socket_path.clone(),
+        params: preset_at(0).params,
+        sequencer: SequencerState.new(pattern_at(0)),
+    }
+    st.logs.push("mcp session started (socket=$socket_path)")
+    st
+}
+
+priv fn mcp_log(mut st: McpServerState, line: str) {
+    if st.logs.len() >= MCP_MAX_LOG_ENTRIES {
+        let trimmed: Vec<str> = []
+        for i in 1..st.logs.len() {
+            trimmed.push(st.logs[i].clone())
+        }
+        st.logs = trimmed
+    }
+    st.logs.push(line.clone())
+}
+
+priv fn mcp_try_live(
+    st: McpServerState,
+    cmd: ControlCmd,
+) -> Option<mcp.Tool.Result> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    match control_send_command(st.socket_path, control_request_new(cmd), CONTROL_DEFAULT_TIMEOUT_MS) {
+        .Ok(reply) => {
+            if reply.ok {
+                .Some(mcp.Tool.Result.text(reply.data_json.clone()))
+            } else {
+                let msg = reply.error ?? "live Pulse instance returned an error"
+                .Some(mcp.Tool.Result.error(msg.clone()))
+            }
+        }
+        .Err(ControlError.NotRunning { .. }) => .None,
+        .Err(err) => .Some(mcp.Tool.Result.error(format_control_error(err))),
+    }
+}
+
+priv fn mcp_param_item(params: SynthParams, id: ParamId) -> McpParamItem {
+    let spec = param_spec(id)
+    McpParamItem {
+        key: spec.key,
+        label: spec.label,
+        section: spec.section.label(),
+        unit: spec.unit,
+        value: params.value(id),
+        normalized: params.normalized(id),
+        display: params.format_value(id),
+        min: spec.min_val,
+        max: spec.max_val,
+        default_value: spec.default_val,
+    }
+}
+
+priv fn mcp_offline_status(st: McpServerState) -> mcp.Tool.Result {
+    let payload = McpStatusPayload {
+        mode: "offline",
+        version: CLI_VERSION_STR,
+        socket: st.socket_path.clone(),
+        preset: st.params.preset_name.clone(),
+        engine: st.params.engine.label(),
+        playing: st.sequencer.playing,
+        bpm: st.sequencer.pattern.bpm,
+        swing_pct: st.sequencer.pattern.swing_pct,
+        active_notes: st.active_notes.clone(),
+    }
+    mcp.Tool.Result.text(std.json.encode<McpStatusPayload>(payload))
+}
+
+priv fn mcp_offline_list_params(st: McpServerState) -> mcp.Tool.Result {
+    let ids = all_param_ids()
+    let items: Vec<McpParamItem> = []
+    for i in 0..ids.len() {
+        items.push(mcp_param_item(st.params, ids[i]))
+    }
+    mcp.Tool.Result.text(std.json.encode<Vec<McpParamItem>>(items))
+}
+
+priv fn mcp_offline_get_param(st: McpServerState, name: str) -> mcp.Tool.Result {
+    let id = match param_from_key(name) {
+        .Some(k) => k,
+        .None => return mcp.Tool.Result.error("unknown parameter '$name'; call pulse_list_params for valid keys"),
+    }
+    let item = mcp_param_item(st.params, id)
+    mcp.Tool.Result.text(std.json.encode<McpParamItem>(item))
+}
+
+priv fn mcp_offline_set_param(mut st: McpServerState, name: str, value: f64) -> mcp.Tool.Result {
+    let id = match param_from_key(name) {
+        .Some(k) => k,
+        .None => return mcp.Tool.Result.error("unknown parameter '$name'; call pulse_list_params for valid keys"),
+    }
+    st.params.set_value(id, value.to_f32())
+    let actual = st.params.value(id)
+    let disp = st.params.format_value(id)
+    let key = param_spec(id).key
+    mcp_log(mut st, "offline set_param $key=$actual")
+    let out = McpParamMutation {
+        mode: "offline",
+        name: key,
+        value: actual,
+        display: disp,
+        source: "mcp",
+    }
+    mcp.Tool.Result.text(std.json.encode<McpParamMutation>(out))
+}
+
+priv fn mcp_offline_list_presets() -> mcp.Tool.Result {
+    let out: Vec<McpPresetItem> = []
+    for i in 0..preset_count() {
+        let entry = preset_at(i)
+        out.push(McpPresetItem {
+            name: entry.name,
+            category: entry.category,
+            engine: entry.params.engine.label(),
+            description: entry.description,
+        })
+    }
+    mcp.Tool.Result.text(std.json.encode<Vec<McpPresetItem>>(out))
+}
+
+priv fn mcp_offline_load_preset(mut st: McpServerState, name: str) -> mcp.Tool.Result {
+    let entry = match preset_by_name(name) {
+        .Some(e) => e,
+        .None => return mcp.Tool.Result.error("unknown preset '$name'; call pulse_list_presets for valid names"),
+    }
+    st.params = entry.params
+    mcp_log(mut st, "offline load_preset ${entry.name}")
+    mcp_offline_status(st)
+}
+
+priv fn mcp_offline_note_on(mut st: McpServerState, midi: u8, velocity: f32) -> mcp.Tool.Result {
+    let found = false
+    for i in 0..st.active_notes.len() {
+        if st.active_notes[i] == midi { found = true }
+    }
+    if !found {
+        st.active_notes.push(midi)
+    }
+    mcp_log(mut st, "offline note_on midi=$midi vel=$velocity")
+    mcp_offline_status(st)
+}
+
+priv fn mcp_offline_note_off(mut st: McpServerState, midi: u8) -> mcp.Tool.Result {
+    let kept: Vec<u8> = []
+    for i in 0..st.active_notes.len() {
+        if st.active_notes[i] != midi {
+            kept.push(st.active_notes[i])
+        }
+    }
+    st.active_notes = kept
+    mcp_log(mut st, "offline note_off midi=$midi")
+    mcp_offline_status(st)
+}
+
+priv fn mcp_offline_set_step(
+    mut st: McpServerState,
+    lane: str,
+    step: u8,
+    active: bool,
+    note: Option<u8>,
+    velocity: f32,
+) -> mcp.Tool.Result {
+    let idx = step.to_u64()
+    if lane == "synth" {
+        let cur = st.sequencer.pattern.synth[idx]
+        let deg = cur.degree
+        let oct = match note {
+            .Some(m) => ((m.to_i32()) / 12) - 1,
+            .None => cur.octave,
+        }
+        st.sequencer.set_synth_step(idx, SynthStep {
+            active,
+            degree: deg,
+            octave: oct,
+            velocity,
+            accent: velocity >= 0.92,
+            gate_steps: cur.gate_steps,
+        })
+    } else {
+        let dl = match DrumLane.from_name(lane) {
+            .Some(d) => d,
+            .None => return mcp.Tool.Result.error("unknown sequencer lane '$lane'"),
+        }
+        st.sequencer.set_drum_step(dl, idx, DrumStep {
+            active,
+            velocity,
+            accent: velocity >= 0.92,
+        })
+    }
+    mcp_log(mut st, "offline set_step lane=$lane step=$step active=$active")
+    let out = McpStepMutation { mode: "offline", lane: lane.clone(), step, active, velocity }
+    mcp.Tool.Result.text(std.json.encode<McpStepMutation>(out))
+}
+
+priv fn mcp_offline_set_transport(
+    mut st: McpServerState,
+    playing: Option<bool>,
+    bpm: Option<f32>,
+    swing: Option<f32>,
+) -> mcp.Tool.Result {
+    if playing is .Some(p) { st.sequencer.set_playing(p) }
+    if bpm is .Some(b) { st.sequencer.set_bpm(b) }
+    if swing is .Some(sw) { st.sequencer.set_swing(sw) }
+    mcp_log(mut st, "offline set_transport bpm=${st.sequencer.pattern.bpm}")
+    let out = McpTransportPayload {
+        mode: "offline",
+        playing: st.sequencer.playing,
+        bpm: st.sequencer.pattern.bpm,
+        swing_pct: st.sequencer.pattern.swing_pct,
+    }
+    mcp.Tool.Result.text(std.json.encode<McpTransportPayload>(out))
+}
+
+priv fn mcp_offline_qa(st: McpServerState, bars: u32) -> mcp.Tool.Result {
+    let clamped = if bars < 1 { 1u64 } else if bars > 8 { 8u64 } else { bars.to_u64() }
+    let rep = run_synth_qa(st.params, st.sequencer.pattern, clamped)
+    mcp.Tool.Result.text(rep.to_json())
+}
+
+priv fn mcp_offline_render_wav(
+    mut st: McpServerState,
+    path: str,
+    bars: u32,
+    fmt_name: str,
+) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let fmt = match WavFormat.from_name(fmt_name) {
+        .Some(f) => f,
+        .None => return mcp.Tool.Result.error("invalid WAV format '$fmt_name' (expected pcm16, pcm24, or f32)"),
+    }
+    let clamped = if bars < 1 { 1u32 } else if bars > 8 { 8u32 } else { bars }
+    let written: Option<u64> = try write_wav_file(path, st.params, st.sequencer.pattern, clamped.to_u64(), fmt)
+    match written {
+        .Some(bytes) => {
+            mcp_log(mut st, "offline render_wav $path ($bytes bytes)")
+            let out = McpRenderPayload {
+                mode: "offline",
+                path: path.clone(),
+                format: fmt.name(),
+                bars: clamped,
+                bytes,
+                bpm: st.sequencer.pattern.bpm,
+            }
+            mcp.Tool.Result.text(std.json.encode<McpRenderPayload>(out))
+        }
+        .None => mcp.Tool.Result.error("failed to render or write WAV file to '$path'"),
+    }
+}
+
+priv fn mcp_offline_logs(st: McpServerState, limit: u32) -> mcp.Tool.Result {
+    let cap = limit.to_u64()
+    let total = st.logs.len()
+    let start = if total > cap { total - cap } else { 0u64 }
+    let slice: Vec<str> = []
+    for i in start..total {
+        slice.push(st.logs[i].clone())
+    }
+    let out = McpLogsPayload { mode: "offline", entries: slice }
+    mcp.Tool.Result.text(std.json.encode<McpLogsPayload>(out))
+}
+
+priv fn mcp_require_live_error(st: McpServerState, tool_name: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.error(
+        "Pulse GUI is not running at ${st.socket_path}; launch Pulse (or --demo --headless-daemon) to call $tool_name"
+    )
+}
+
+/// Dispatch one official `mcp.Tool.Call`: tries the live Pulse Unix control socket first,
+/// seamlessly falling back to offline synthesis/QA state when no GUI window is running.
+priv fn mcp_dispatch_tool(
+    mut st: McpServerState,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let name = call.name
+    if name == "pulse_status" {
+        return mcp_try_live(st, ControlCmd.Status) ?? mcp_offline_status(st)
+    }
+    if name == "pulse_inspect" {
+        return mcp_try_live(st, ControlCmd.Inspect) ?? mcp_require_live_error(st, name)
+    }
+    if name == "pulse_screenshot" {
+        let args = match try call.decode<McpScreenshotArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.Screenshot { path: args.path }) ?? mcp_require_live_error(st, name)
+    }
+    if name == "pulse_list_params" {
+        return mcp_try_live(st, ControlCmd.ListParams) ?? mcp_offline_list_params(st)
+    }
+    if name == "pulse_get_param" {
+        let args = match try call.decode<McpParamNameArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.GetParam { name: args.name.clone() })
+            ?? mcp_offline_get_param(st, args.name)
+    }
+    if name == "pulse_set_param" {
+        let args = match try call.decode<McpSetParamArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        if args.value != args.value {
+            return mcp.Tool.Result.error("parameter value cannot be NaN")
+        }
+        return mcp_try_live(st, ControlCmd.SetParam {
+            name: args.name.clone(),
+            value: args.value,
+            source: "mcp",
+        }) ?? mcp_offline_set_param(mut st, args.name, args.value)
+    }
+    if name == "pulse_list_presets" {
+        return mcp_try_live(st, ControlCmd.ListPresets) ?? mcp_offline_list_presets()
+    }
+    if name == "pulse_load_preset" {
+        let args = match try call.decode<McpPresetNameArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.LoadPreset { name: args.name.clone() })
+            ?? mcp_offline_load_preset(mut st, args.name)
+    }
+    if name == "pulse_note_on" {
+        let args = match try call.decode<McpNoteOnArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        if args.midi > 127u8 || args.velocity < 0.0 || args.velocity > 1.0 {
+            return mcp.Tool.Result.error("invalid note_on arguments (midi 0..127, velocity 0..1)")
+        }
+        return mcp_try_live(st, ControlCmd.NoteOn { midi: args.midi, velocity: args.velocity })
+            ?? mcp_offline_note_on(mut st, args.midi, args.velocity)
+    }
+    if name == "pulse_note_off" {
+        let args = match try call.decode<McpNoteOffArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        if args.midi > 127u8 {
+            return mcp.Tool.Result.error("invalid midi note (expected 0..127)")
+        }
+        return mcp_try_live(st, ControlCmd.NoteOff { midi: args.midi })
+            ?? mcp_offline_note_off(mut st, args.midi)
+    }
+    if name == "pulse_set_step" {
+        let args = match try call.decode<McpSetStepArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        let lane = match normalize_step_lane(args.lane) {
+            .Some(l) => l,
+            .None => return mcp.Tool.Result.error("unknown lane '${args.lane}' (expected kick, rim, clap, hat, or synth)"),
+        }
+        if args.step > 15u8 || args.velocity < 0.0 || args.velocity > 1.0 {
+            return mcp.Tool.Result.error("invalid set_step arguments (step 0..15, velocity 0..1)")
+        }
+        if args.note is .Some(n) {
+            if n > 127u8 {
+                return mcp.Tool.Result.error("invalid step midi note (expected 0..127)")
+            }
+        }
+        return mcp_try_live(st, ControlCmd.SetStep {
+            lane: lane.clone(),
+            step: args.step,
+            active: args.active,
+            note: args.note,
+            velocity: args.velocity,
+        }) ?? mcp_offline_set_step(mut st, lane, args.step, args.active, args.note, args.velocity)
+    }
+    if name == "pulse_set_transport" {
+        let args = match try call.decode<McpSetTransportArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.SetTransport {
+            playing: args.playing,
+            bpm: args.bpm,
+            swing: args.swing,
+        }) ?? mcp_offline_set_transport(mut st, args.playing, args.bpm, args.swing)
+    }
+    if name == "pulse_qa" {
+        let args = match try call.decode<McpQaArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.RunQa { bars: args.bars }) ?? mcp_offline_qa(st, args.bars)
+    }
+    if name == "pulse_render_wav" {
+        let args = match try call.decode<McpRenderWavArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.RenderWav { path: args.path.clone(), bars: args.bars })
+            ?? mcp_offline_render_wav(mut st, args.path, args.bars, args.format)
+    }
+    if name == "pulse_export_blood" {
+        return mcp_try_live(st, ControlCmd.ExportBlood)
+            ?? mcp.Tool.Result.text(generate_blood_code(st.params, st.sequencer.pattern))
+    }
+    if name == "pulse_logs" {
+        let args = match try call.decode<McpLogsArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error(bad.format()),
+        }
+        return mcp_try_live(st, ControlCmd.Logs { limit: args.limit }) ?? mcp_offline_logs(st, args.limit)
+    }
+    if name == "pulse_quit" {
+        return mcp_try_live(st, ControlCmd.Quit) ?? mcp_require_live_error(st, name)
+    }
+    mcp.Tool.Result.error("unknown tool '$name'")
+}
+
+priv fn mcp_new_session() -> Result<mcp.Session, str> {
+    let catalog = match mcp_build_catalog() {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let cfg = mcp.Session.Config.new("pulse", CLI_VERSION_STR.clone())
+    cfg.instructions = .Some(
+        "Drive Pulse's Apple Liquid Glass synthesizer live via its Unix control socket (knobs glow violet when modulated) or synthesize, render WAV, export Blood code, and run Silent Critic QA offline."
+    )
+    match try mcp.Session.new(move cfg, move catalog) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("failed to initialize MCP session"),
+    }
+}
+
+/// Run the official `pkg/mcp` stdio server loop (`pulse mcp [--socket <path>]`).
+priv fn run_mcp_stdio(
+    spec: McpInvocation,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let sock = match spec.socket {
+        .Some(p) => p,
+        .None => control_default_socket_path(false),
+    }
+    let session = match mcp_new_session() {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("pulse mcp: $msg")
+            return 1
+        }
+    }
+    let st = mcp_server_state_new(sock)
+    let runner = mcp.stdio.Runner.new()
+    while true {
+        let next_ev = match try runner.next(mut session) {
+            .Ok(ev) => ev,
+            .Err(_) => return 1,
+        }
+        match next_ev {
+            .Some(ev) => match ev {
+                mcp.Event.CallTool { call } => {
+                    let reply = mcp_dispatch_tool(mut st, call)
+                    let _ = session.reply_tool(call.id, move reply)
+                }
+                mcp.Event.Initialized { .. } => {
+                    mcp_log(mut st, "mcp client initialized")
+                }
+                _ => (),
+            },
+            .None => break,
+        }
+    }
+    let _ = match try runner.flush(mut session) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    0
+}

@@ -1,0 +1,342 @@
+namespace pulse
+
+test "CLI parser handles GUI flags, version, help, and top-level subcommands" {
+    assert(cli_version_text() == "pulse 0.1.0")
+    assert(cli_usage_text().contains("pulse mcp"))
+
+    let empty: [str; 0] = []
+    assert(parse_cli_args(empty) == .Ok(CliCommand.Gui { launch: GuiLaunch {} }))
+
+    let gui_args = [
+        "--demo",
+        "--headless-render", "/tmp/p.png",
+        "--headless-daemon",
+        "--socket", "/tmp/p.sock",
+        "--motion-trace",
+        "--no-onboarding",
+        "--frames", "5",
+    ]
+    let parsed_gui = match parse_cli_args(gui_args) {
+        .Ok(CliCommand.Gui { launch }) => launch,
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(parsed_gui.demo)
+    assert(parsed_gui.headless_render == .Some("/tmp/p.png"))
+    assert(parsed_gui.headless_daemon)
+    assert(parsed_gui.socket == .Some("/tmp/p.sock"))
+    assert(parsed_gui.motion_trace)
+    assert(parsed_gui.no_onboarding)
+    assert(parsed_gui.frames == 5)
+
+    assert(parse_cli_args(["--version"]) == .Ok(CliCommand.Version))
+    assert(parse_cli_args(["-V"]) == .Ok(CliCommand.Version))
+    assert(parse_cli_args(["--help"]) == .Ok(CliCommand.Help))
+    assert(parse_cli_args(["-h"]) == .Ok(CliCommand.Help))
+
+    assert(
+        parse_cli_args(["render", "out.wav", "--preset", "Juno Velvet", "--bars", "4", "--format", "f32", "--bpm", "128"])
+            == .Ok(CliCommand.Render {
+                spec: RenderInvocation {
+                    path: "out.wav",
+                    preset: .Some("Juno Velvet"),
+                    bars: 4,
+                    format: WavFormat.Float32,
+                    bpm: .Some(128.0),
+                },
+            })
+    )
+    assert(
+        parse_cli_args(["qa", "--preset", "Crimson Moon", "--bars", "2", "--json"])
+            == .Ok(CliCommand.Qa {
+                spec: QaInvocation { preset: .Some("Crimson Moon"), bars: 2, as_json: true },
+            })
+    )
+    assert(
+        parse_cli_args(["export-blood", "--preset", "FM Crystal Bell"])
+            == .Ok(CliCommand.ExportBlood {
+                spec: ExportBloodInvocation { preset: .Some("FM Crystal Bell") },
+            })
+    )
+    assert(
+        parse_cli_args(["mcp", "--socket", "/tmp/live.sock"])
+            == .Ok(CliCommand.Mcp { spec: McpInvocation { socket: .Some("/tmp/live.sock") } })
+    )
+    assert(
+        parse_cli_args(["update-check", "--json", "--allow-prerelease"])
+            == .Ok(CliCommand.UpdateCheck {
+                spec: UpdateCheckInvocation { as_json: true, allow_prerelease: true, release_json: .None },
+            })
+    )
+}
+
+test "CLI parser handles all 18 ctl subcommands and rejects invalid arguments" {
+    assert(
+        parse_cli_args(["ctl", "--socket", "/tmp/s.sock", "--timeout-ms", "2000", "status"])
+            == .Ok(CliCommand.Ctl {
+                spec: CtlInvocation { socket: .Some("/tmp/s.sock"), timeout_ms: 2000, cmd: ControlCmd.Status },
+            })
+    )
+    assert(parse_cli_args(["ctl", "inspect"]) is .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.Inspect, .. } }))
+    assert(
+        parse_cli_args(["ctl", "screenshot", "/tmp/ui.png"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.Screenshot { path: "/tmp/ui.png" } } })
+    )
+    assert(parse_cli_args(["ctl", "params"]) is .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.ListParams, .. } }))
+    assert(
+        parse_cli_args(["ctl", "get", "cutoff_hz"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.GetParam { name: "cutoff_hz" } } })
+    )
+    assert(
+        parse_cli_args(["ctl", "set", "cutoff_hz", "2200.5"])
+            == .Ok(CliCommand.Ctl {
+                spec: CtlInvocation { cmd: ControlCmd.SetParam { name: "cutoff_hz", value: 2200.5, source: "cli" } },
+            })
+    )
+    assert(parse_cli_args(["ctl", "presets"]) is .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.ListPresets, .. } }))
+    assert(
+        parse_cli_args(["ctl", "preset", "Juno Velvet"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.LoadPreset { name: "Juno Velvet" } } })
+    )
+    assert(
+        parse_cli_args(["ctl", "note-on", "60", "0.9"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.NoteOn { midi: 60u8, velocity: 0.9 } } })
+    )
+    assert(
+        parse_cli_args(["ctl", "note-off", "60"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.NoteOff { midi: 60u8 } } })
+    )
+    assert(parse_cli_args(["ctl", "panic"]) is .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.AllNotesOff, .. } }))
+    assert(
+        parse_cli_args(["ctl", "step", "synth", "4", "on", "64", "0.8"])
+            == .Ok(CliCommand.Ctl {
+                spec: CtlInvocation {
+                    cmd: ControlCmd.SetStep {
+                        lane: "synth",
+                        step: 4u8,
+                        active: true,
+                        note: .Some(64u8),
+                        velocity: 0.8,
+                    },
+                },
+            })
+    )
+    assert(
+        parse_cli_args(["ctl", "transport", "--play", "--bpm", "124", "--swing", "56"])
+            == .Ok(CliCommand.Ctl {
+                spec: CtlInvocation {
+                    cmd: ControlCmd.SetTransport { playing: .Some(true), bpm: .Some(124.0), swing: .Some(56.0) },
+                },
+            })
+    )
+    assert(
+        parse_cli_args(["ctl", "qa", "--bars", "4"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.RunQa { bars: 4 } } })
+    )
+    assert(
+        parse_cli_args(["ctl", "render", "/tmp/live.wav", "--bars", "2"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.RenderWav { path: "/tmp/live.wav", bars: 2 } } })
+    )
+    assert(parse_cli_args(["ctl", "export-blood"]) is .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.ExportBlood, .. } }))
+    assert(
+        parse_cli_args(["ctl", "logs", "--limit", "20"])
+            == .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.Logs { limit: 20 } } })
+    )
+    assert(parse_cli_args(["ctl", "quit"]) is .Ok(CliCommand.Ctl { spec: CtlInvocation { cmd: ControlCmd.Quit, .. } }))
+
+    // Error paths.
+    assert(parse_cli_args(["bogus"]) is .Err(_))
+    assert(parse_cli_args(["ctl"]) is .Err(_))
+    assert(parse_cli_args(["ctl", "unknown"]) is .Err(_))
+    assert(parse_cli_args(["ctl", "step", "kick", "16", "on"]) is .Err(_))
+    assert(parse_cli_args(["ctl", "step", "badlane", "0", "on"]) is .Err(_))
+    assert(parse_cli_args(["ctl", "transport", "--play", "--stop"]) is .Err(_))
+    assert(parse_cli_args(["ctl", "transport"]) is .Err(_))
+    assert(parse_cli_args(["ctl", "note-on", "128"]) is .Err(_))
+    assert(parse_cli_args(["render"]) is .Err(_))
+    assert(parse_cli_args(["render", "out.wav", "--format", "mp3"]) is .Err(_))
+    assert(parse_cli_args(["qa", "--bars", "0"]) is .Err(_))
+}
+
+test "collect_env_args reads sequential positional arguments" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("qa")
+        std.sys.Env.Test.push_arg("--json")
+        let collected = collect_env_args()
+        assert(collected.len() == 2)
+        assert(collected[0] == "qa" && collected[1] == "--json")
+    }
+}
+
+test "offline CLI render, qa, export-blood, and update-check succeed cleanly" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        // Offline WAV render into MemFs.
+        let rc_render = run_render(RenderInvocation {
+            path: "/pulse-test.wav",
+            preset: .Some("Crimson Moon"),
+            bars: 1,
+            format: WavFormat.Pcm16,
+            bpm: .Some(124.0),
+        })
+        assert(rc_render == 0)
+        let wav_bytes = match try std.sys.Fs.read("/pulse-test.wav") {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(wav_bytes.len() > 44)
+        let decoded = match try audio.decode_wav(wav_bytes.view_of()) {
+            .Ok(buf) => buf,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(decoded.sample_rate == 48000u32 && decoded.all_finite() && decoded.frames() > 10_000)
+
+        // Unknown preset returns usage exit code 2.
+        let rc_bad_preset = run_render(RenderInvocation {
+            path: "/bad.wav",
+            preset: .Some("Nonexistent Preset"),
+            bars: 1,
+            format: WavFormat.Pcm24,
+            bpm: .None,
+        })
+        assert(rc_bad_preset == 2)
+
+        // Offline Silent Critic QA (--json and summary table).
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_qa_json = run_qa(QaInvocation {
+            preset: .Some("Crimson Moon"),
+            bars: 2,
+            as_json: true,
+        })
+        assert(rc_qa_json == 0)
+        let qa_json = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(qa_json.contains("\"passed\":true"))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_qa_tbl = run_qa(QaInvocation {
+            preset: .Some("Juno Velvet"),
+            bars: 2,
+            as_json: false,
+        })
+        assert(rc_qa_tbl == 0)
+        let qa_tbl = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(qa_tbl.contains("PASS") && qa_tbl.contains("LUFS"))
+
+        assert(run_qa(QaInvocation { preset: .Some("Unknown"), bars: 2, as_json: false }) == 2)
+
+        // Offline Blood codegen export.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_exp = run_export_blood(ExportBloodInvocation { preset: .Some("FM Crystal Bell") })
+        assert(rc_exp == 0)
+        let code_out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(code_out.contains("audio.") && code_out.contains("FM Crystal Bell"))
+        assert(run_export_blood(ExportBloodInvocation { preset: .Some("Unknown") }) == 2)
+
+        // Offline update-check (offline + release JSON evaluation).
+        std.sys.Stdio.Capture.clear_stdout()
+        assert(run_update_check(UpdateCheckInvocation { as_json: true }) == 0)
+        let upd_offline = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(upd_offline.contains("\"status\":\"offline\"") && upd_offline.contains("Pulse-0.1.0-macos-arm64.tar.gz"))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let mock_rel = r#"{"tag_name":"v0.2.0","draft":false,"prerelease":false,"html_url":"https://github.com/Abdullah73k/pulse/releases/tag/v0.2.0","assets":[{"name":"Pulse-0.2.0-macos-arm64.tar.gz","browser_download_url":"https://github.com/Abdullah73k/pulse/releases/download/v0.2.0/Pulse-0.2.0-macos-arm64.tar.gz","size":4194304,"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+        assert(
+            run_update_check(UpdateCheckInvocation {
+                as_json: true,
+                allow_prerelease: false,
+                release_json: .Some(mock_rel),
+            }) == 0
+        )
+        let upd_avail = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        assert(upd_avail.contains("\"status\":\"available\"") && upd_avail.contains("\"latest\":\"0.2.0\""))
+    }
+}
+
+test "run_ctl talks to a live Unix ControlServer and handles NotRunning cleanly" {
+    provide { std.sys.Host } {
+        let dir = match try std.test.TempDir.new_in("/tmp", "pcli-") {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        defer dir.close_quiet()
+
+        let sock = match try dir.join("ctl.sock") {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+
+        // NotRunning yields exit code 1 with actionable stderr hint.
+        provide { std.sys.Stdio.Capture } {
+            let rc_missing = run_ctl(CtlInvocation {
+                socket: .Some(sock.clone()),
+                timeout_ms: 500,
+                cmd: ControlCmd.Status,
+            })
+            assert(rc_missing == 1)
+            let err_txt = (try std.sys.Stdio.Capture.stderr_text()).ok() ?? ""
+            assert(err_txt.contains("not running"))
+        }
+
+        let srv = match control_server_open(sock) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        defer control_server_close(move srv)
+
+        let (rc_live, out_live) = provide { std.tasks.PoolTasks } {
+            scope {
+                let sock_c = sock.clone()
+                let client_task = fork {
+                    provide { std.sys.Unix.Live, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+                        let rc = run_ctl(CtlInvocation {
+                            socket: .Some(sock_c.clone()),
+                            timeout_ms: 2000,
+                            cmd: ControlCmd.SetParam {
+                                name: "cutoff_hz",
+                                value: 2400.0,
+                                source: "cli",
+                            },
+                        })
+                        let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+                        (rc, out)
+                    }
+                }
+                let served: u64 = 0
+                let deadline = control_deadline_ns(2000)
+                while served == 0 && std.sys.Clock.now() < deadline {
+                    served += control_server_serve_pending(srv, 4, 1000, |req: ControlRequest| -> ControlReply {
+                        match req.cmd {
+                            ControlCmd.SetParam { name, value, source } =>
+                                control_reply_ok("{\"ok\":true,\"name\":\"$name\",\"value\":$value,\"source\":\"$source\"}"),
+                            _ => control_reply_fail("unexpected"),
+                        }
+                    })
+                    if served == 0 {
+                        std.tasks.fiber_yield()
+                    }
+                }
+                assert(served == 1)
+                std.tasks.Task.join_ok(move client_task)
+            }
+        }
+        assert(rc_live == 0)
+        assert(out_live.contains("\"name\":\"cutoff_hz\""))
+        assert(out_live.contains("\"source\":\"cli\""))
+    }
+}
